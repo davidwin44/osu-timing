@@ -241,6 +241,8 @@ pub struct Backend {
     history: History,
     warning: Option<String>,
     profile: Option<String>,
+    /// The latest player's name as osu! shows it; `profile` is its lookup key.
+    profile_name: Option<String>,
     cached_map: Option<(String, PathBuf)>,
     libraries: Vec<Library>,
     auto_apply: AutoApply,
@@ -256,6 +258,7 @@ impl Backend {
             history,
             warning: history_warning.or(settings_warning),
             profile,
+            profile_name: None,
             cached_map: None,
             libraries: Vec::new(),
             auto_apply: AutoApply::load(),
@@ -285,6 +288,7 @@ impl Backend {
         };
         self.cached_map = Some((analysis.map_hash.clone(), analysis.map_path.clone()));
         self.profile = Some(history::key(&analysis.player));
+        self.profile_name = Some(analysis.player.trim().to_string());
         if !canceled.load(Ordering::Relaxed) && analysis.excluded().is_none() {
             if let Some(summary) = &analysis.summary {
                 if self.history.record(&analysis.player, &analysis.song, analysis.played_at_ticks, summary.median) {
@@ -360,7 +364,7 @@ impl Backend {
             }
         };
         Object::new()
-            .optional_string("player", self.profile.as_deref())
+            .optional_string("player", self.profile_name.as_deref().or(self.profile.as_deref()))
             .integer("songs", medians.len() as i64)
             .integer("minSongs", MIN_SONGS as i64)
             .numbers("medians", &medians)

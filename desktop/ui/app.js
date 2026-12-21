@@ -89,8 +89,14 @@ async function pickMap() {
   if (path) openPaths([path]);
 }
 
+let calibrationRequest = 0;
+
 async function refreshCalibration() {
-  state.calibration = JSON.parse(await invoke("calibration", { offset: offsetValue() }));
+  // Typing sends a request per keystroke. Only the newest answer is shown.
+  const request = ++calibrationRequest;
+  const calibration = JSON.parse(await invoke("calibration", { offset: offsetValue() }));
+  if (request !== calibrationRequest) return;
+  state.calibration = calibration;
   renderCalibration();
 }
 
@@ -164,7 +170,9 @@ function renderCalibration() {
     advice.append(element("p", "big", heading));
     const timing = `Median ${Math.abs(median).toFixed(1)} ms ${median < 0 ? "early" : "late"} across songs.`;
     advice.append(element("p", "", automatic ? timing : `${timing} Change Universal offset in osu!'s audio settings.`));
-    if (!automatic) advice.append(element("p", "muted", "Start a new calibration after changing the setting."));
+    advice.append(element("p", "muted", automatic
+      ? "Auto-apply changes the setting from plays it detects. To change it yourself, turn off Apply offset when osu!stable closes."
+      : "Start a new calibration after changing the setting."));
   }
 
   const excluded = state.result && state.result.ok ? state.result.excluded : null;

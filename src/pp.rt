@@ -9,7 +9,7 @@ use crate::ppmap::{self, Map};
 use crate::ppperf::{self, Hits};
 
 /// Fewer graph points are sent than kept; drops always keep their points.
-const GRAPH_POINTS: usize = 240;
+const GRAPH_POINTS: usize = 400;
 const MIN_INTERVAL: Duration = Duration::from_millis(120);
 const MERGE_WINDOW_MS: i32 = 4000;
 

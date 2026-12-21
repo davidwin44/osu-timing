@@ -393,6 +393,117 @@ function svgElement(tag, attributes) {
   return node;
 }
 
+// The pp graph: pp on the y axis with gridlines, play time on the x axis,
+// the if-FC line, drop markers, and a readout that follows the pointer.
+const ppGraph = { pp: null, hoverX: null };
+
+function niceStep(range) {
+  const rough = range / 4;
+  const power = 10 ** Math.floor(Math.log10(rough));
+  const fraction = rough / power;
+  return (fraction <= 1 ? 1 : fraction <= 2 ? 2 : fraction <= 5 ? 5 : 10) * power;
+}
+
+function drawPpGraph(pp) {
+  ppGraph.pp = pp;
+  const graph = $("pp-graph");
+  graph.replaceChildren();
+  const points = pp.graph;
+  const width = Math.max(200, graph.clientWidth);
+  const height = graph.clientHeight || 150;
+  graph.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  const left = 46;
+  const right = 10;
+  const top = 10;
+  const bottom = 20;
+  if (!points.length) {
+    ppGraph.scale = null;
+    return;
+  }
+
+  const start = points[0][0];
+  const end = Math.max(points[points.length - 1][0], start + 10000);
+  const highest = Math.max(1, pp.fc || 0, ...points.map((point) => point[1]));
+  const step = niceStep(highest);
+  const max = Math.ceil((highest * 1.04) / step) * step;
+  const x = (time) => left + ((time - start) / (end - start)) * (width - left - right);
+  const y = (value) => height - bottom - (value / max) * (height - top - bottom);
+  ppGraph.scale = { x, y, start, end, left, right, top, bottom, width, height };
+
+  for (let value = 0; value <= max + step / 2; value += step) {
+    graph.append(svgElement("line", { class: "grid", x1: left, x2: width - right, y1: y(value), y2: y(value) }));
+    const label = svgElement("text", { class: "tick", x: left - 6, y: y(value) + 4, "text-anchor": "end" });
+    label.textContent = `${Number(value.toFixed(1))}pp`;
+    graph.append(label);
+  }
+  for (const [time, anchor] of [[start, "start"], [(start + end) / 2, "middle"], [end, "end"]]) {
+    const label = svgElement("text", { class: "tick", x: x(time), y: height - 5, "text-anchor": anchor });
+    label.textContent = clock(time);
+    graph.append(label);
+  }
+
+  const line = points.map(([time, value], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(value).toFixed(1)}`).join("");
+  const last = points[points.length - 1];
+  graph.append(svgElement("path", { class: "area", d: `${line}L${x(last[0]).toFixed(1)},${y(0)}L${x(start).toFixed(1)},${y(0)}Z` }));
+  if (pp.fc) {
+    graph.append(svgElement("line", { class: "fc", x1: left, x2: width - right, y1: y(pp.fc), y2: y(pp.fc) }));
+    const label = svgElement("text", { class: "fc-label", x: width - right - 4, y: y(pp.fc) - 4, "text-anchor": "end" });
+    label.textContent = "if FC";
+    graph.append(label);
+  }
+  graph.append(svgElement("path", { class: "line", d: line }));
+  for (const drop of pp.drops) {
+    graph.append(svgElement("circle", { class: "drop", cx: x(drop.time), cy: y(drop.after), r: 3.5 }));
+  }
+  drawPpHover();
+}
+
+// Shows the pp at the graph point nearest the pointer.
+function drawPpHover() {
+  const graph = $("pp-graph");
+  const tip = $("pp-tip");
+  graph.querySelectorAll(".cursor, .cursor-dot").forEach((node) => node.remove());
+  const scale = ppGraph.scale;
+  const pp = ppGraph.pp;
+  if (ppGraph.hoverX === null || !scale || !pp || !pp.graph.length) {
+    tip.hidden = true;
+    return;
+  }
+  const points = pp.graph;
+  const time = scale.start + ((ppGraph.hoverX - scale.left) / (scale.width - scale.left - scale.right)) * (scale.end - scale.start);
+  let nearest = points[0];
+  for (const point of points) {
+    if (Math.abs(point[0] - time) < Math.abs(nearest[0] - time)) nearest = point;
+  }
+  const [pointTime, value] = nearest;
+  const cx = scale.x(pointTime);
+  graph.append(svgElement("line", { class: "cursor", x1: cx, x2: cx, y1: scale.top, y2: scale.height - scale.bottom }));
+  graph.append(svgElement("circle", { class: "cursor-dot", cx, cy: scale.y(value), r: 4.5 }));
+
+  tip.replaceChildren(element("span", "", `${clock(pointTime)}  `), element("strong", "", `${value.toFixed(1)}pp`));
+  const drop = pp.drops.find((entry) => Math.abs(entry.time - pointTime) <= 250);
+  if (drop) tip.append(element("span", "why", `  ${drop.reason} −${(drop.before - drop.after).toFixed(1)}pp`));
+  tip.hidden = false;
+  const box = graph.getBoundingClientRect();
+  const pixel = (cx / scale.width) * box.width;
+  const tipWidth = tip.offsetWidth;
+  tip.style.left = `${Math.min(Math.max(0, pixel - tipWidth / 2), box.width - tipWidth)}px`;
+}
+
+$("pp-graph").addEventListener("pointermove", (event) => {
+  const box = event.currentTarget.getBoundingClientRect();
+  const scale = ppGraph.scale;
+  ppGraph.hoverX = scale ? ((event.clientX - box.left) / box.width) * scale.width : null;
+  drawPpHover();
+});
+$("pp-graph").addEventListener("pointerleave", () => {
+  ppGraph.hoverX = null;
+  drawPpHover();
+});
+window.addEventListener("resize", () => {
+  if (ppGraph.pp && !$("pp-panel").hidden) drawPpGraph(ppGraph.pp);
+});
+
 // pp so far, if-FC and SS values, a graph of pp over the play, and why it dropped.
 function renderPp(live) {
   const pp = live.pp;
@@ -413,31 +524,7 @@ function renderPp(live) {
   $("pp-fc").textContent = pp.fc === undefined ? "–" : `${pp.fc.toFixed(1)}pp`;
   $("pp-ss").textContent = `${pp.ss.toFixed(1)}pp · ${pp.stars.toFixed(2)}★`;
 
-  const graph = $("pp-graph");
-  graph.replaceChildren();
-  const points = pp.graph;
-  if (points.length) {
-    const width = 600;
-    const height = 120;
-    const pad = 6;
-    const start = points[0][0];
-    const end = Math.max(points[points.length - 1][0], start + 10000);
-    const top = Math.max(1, pp.fc || 0, ...points.map((point) => point[1])) * 1.08;
-    const x = (time) => pad + ((time - start) / (end - start)) * (width - 2 * pad);
-    const y = (value) => height - pad - (value / top) * (height - 2 * pad);
-    const line = points.map(([time, value], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(value).toFixed(1)}`).join("");
-    const last = points[points.length - 1];
-    graph.append(svgElement("path", { class: "area", d: `${line}L${x(last[0]).toFixed(1)},${height - pad}L${x(start).toFixed(1)},${height - pad}Z` }));
-    if (pp.fc) graph.append(svgElement("line", { class: "fc", x1: pad, x2: width - pad, y1: y(pp.fc), y2: y(pp.fc) }));
-    graph.append(svgElement("path", { class: "line", d: line }));
-    for (const drop of pp.drops) {
-      const marker = svgElement("circle", { class: "drop", cx: x(drop.time), cy: y(drop.after), r: 3.5 });
-      const title = svgElement("title", {});
-      title.textContent = `${clock(drop.time)} ${drop.reason}: −${(drop.before - drop.after).toFixed(1)}pp`;
-      marker.append(title);
-      graph.append(marker);
-    }
-  }
+  drawPpGraph(pp);
 
   const list = $("pp-drops");
   list.replaceChildren();

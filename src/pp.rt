@@ -128,7 +128,7 @@ impl Tracker {
             self.ss = match (&self.prepared, &self.full) {
                 (Some(prepared), Some(full)) => {
                     let objects = prepared.objects.len() as u32;
-                    ppperf::calculate(full, mods, Hits { n300: objects, ..Hits::default() }, full.max_combo).pp
+                    ppperf::calculate(full, mods, Hits { n300: objects, ..Hits::default() }, full.max_combo, None).pp
                 }
                 _ => 0.0,
             };
@@ -136,7 +136,8 @@ impl Tracker {
     }
 
     /// Records the play's judgements. Returns true when pp was recalculated.
-    pub fn update(&mut self, time: i32, hits: Hits, combo: u32, max_combo: u32) -> bool {
+    /// `score` is the play's score v1 total, which sharpens the miss estimate.
+    pub fn update(&mut self, time: i32, hits: Hits, combo: u32, max_combo: u32, score: Option<u32>) -> bool {
         let (Some(prepared), Some(full)) = (&self.prepared, &self.full) else { return false };
         let passed = hits.total() as usize;
         if passed == 0 {
@@ -154,7 +155,7 @@ impl Tracker {
         }
         let mods = prepared.mods;
         let attrs = prepared.attributes(passed);
-        let performance = ppperf::calculate(&attrs, mods, hits, max_combo);
+        let performance = ppperf::calculate(&attrs, mods, hits, max_combo, score);
 
         // If FC: the rest of the map at the same 100 and 50 rate, without misses.
         let objects = prepared.objects.len() as u32;
@@ -162,7 +163,7 @@ impl Tracker {
         let (n100, n50) = (scale(hits.n100), scale(hits.n50));
         let n50 = n50.min(objects - n100);
         let fc_hits = Hits { n300: objects - n100 - n50, n100, n50, misses: 0 };
-        let fc = ppperf::calculate(full, mods, fc_hits, full.max_combo).pp;
+        let fc = ppperf::calculate(full, mods, fc_hits, full.max_combo, None).pp;
         self.fc = fc;
 
         // The most pp still possible: every remaining object a 300, and the
@@ -172,7 +173,7 @@ impl Tracker {
         let remaining_combo = full.max_combo.saturating_sub(attrs.max_combo);
         let best_combo = max_combo.max(combo + remaining_combo);
         let best_hits = Hits { n300: hits.n300 + remaining, ..hits };
-        let max = if remaining == 0 { performance.pp } else { ppperf::calculate(full, mods, best_hits, best_combo).pp };
+        let max = if remaining == 0 { performance.pp } else { ppperf::calculate(full, mods, best_hits, best_combo, None).pp };
         self.max = max;
 
         let sample = Sample { time, hits, combo, max_combo, pp: performance.pp };
@@ -229,7 +230,7 @@ impl Tracker {
                 .number("fc", self.fc)
                 .number("max", self.max)
                 .raw("parts", &Object::new().number("aim", performance.aim).number("speed", performance.speed)
-                    .number("accuracy", performance.accuracy).number("flashlight", performance.flashlight)
+                    .number("accuracy", performance.accuracy).number("reading", performance.reading).number("flashlight", performance.flashlight)
                     .number("effectiveMisses", performance.effective_miss_count).finish());
         }
         object = object.raw("graph", &graph_json(&self.graph, &self.drops));
@@ -277,7 +278,7 @@ pub fn summary(text: &str, mods: u32) -> Result<String, String> {
     let mut lines = format!("{:.2} stars, {} objects, {}x max combo\n", full.stars, objects, full.max_combo);
     for (label, n100) in [("SS", 0_u32), ("~99%", objects / 66), ("~95%", objects * 3 / 40)] {
         let hits = Hits { n300: objects - n100, n100, n50: 0, misses: 0 };
-        lines.push_str(&format!("{:<5} {:.2}pp\n", label, ppperf::calculate(&full, mods, hits, full.max_combo).pp));
+        lines.push_str(&format!("{:<5} {:.2}pp\n", label, ppperf::calculate(&full, mods, hits, full.max_combo, None).pp));
     }
     Ok(lines)
 }

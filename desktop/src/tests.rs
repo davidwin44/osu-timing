@@ -208,6 +208,7 @@ impl FakeGame {
         for (offset, value) in [(0x8A, 40_u16), (0x88, 2), (0x8C, 0), (0x92, 1), (0x94, 12), (0x68, 30)] {
             game.put(score + offset, &value.to_le_bytes());
         }
+        game.u32(score + 0x78, 123_456); // score v1
         game.u32(score + 0x38, heap + 0x700); // List<int>
         game.set_errors(errors);
         game
@@ -234,6 +235,7 @@ fn live_reader_follows_the_game_pointers() {
     let play = snapshot.play.unwrap();
     assert_eq!(play.errors, [-10, 4, 6]);
     assert_eq!(play.counts, [40, 2, 0, 1]);
+    assert_eq!(play.score, 123_456);
     assert_eq!((play.combo, play.max_combo, play.mods, play.accuracy), (12, 30, 16, 98.5));
     assert_eq!(play.player, "Player");
     // Hard Rock raises OD 8 to 10: 300s within 20 ms.
@@ -275,20 +277,20 @@ fn pp_tracker_explains_drops() {
     tracker.start(0);
     let hit = |n300, n100, misses| Hits { n300, n100, n50: 0, misses };
 
-    assert!(tracker.update(1000, hit(20, 0, 0), 40, 40));
+    assert!(tracker.update(1000, hit(20, 0, 0), 40, 40, None));
     std::thread::sleep(std::time::Duration::from_millis(150));
-    assert!(tracker.update(2000, hit(30, 0, 0), 60, 60));
+    assert!(tracker.update(2000, hit(30, 0, 0), 60, 60, None));
     let clean = tracker.json();
     assert!(clean.contains("\"drops\":[]"), "{clean}");
 
     // A miss always recalculates and is explained as a miss.
-    assert!(tracker.update(2100, hit(30, 0, 1), 0, 60));
+    assert!(tracker.update(2100, hit(30, 0, 1), 0, 60, None));
     let after_miss = tracker.json();
     assert!(after_miss.contains("\"reason\":\"Miss\"") && after_miss.contains("60× combo"), "{after_miss}");
 
     // Losing combo without a miss is a slider break.
-    tracker.update(3000, hit(36, 0, 1), 12, 60);
-    tracker.update(3100, hit(36, 0, 1), 0, 60);
+    tracker.update(3000, hit(36, 0, 1), 12, 60, None);
+    tracker.update(3100, hit(36, 0, 1), 0, 60, None);
     let json = tracker.json();
     assert!(json.contains("\"stars\":") && json.contains("\"fc\":") && json.contains("\"graph\":[["), "{json}");
 
@@ -313,18 +315,18 @@ fn max_possible_pp_falls_with_mistakes_and_meets_pp_at_the_end() {
         json[start..].split(|c| c == ',' || c == '}').next().unwrap().parse().unwrap()
     };
 
-    tracker.update(1000, Hits { n300: 10, ..Hits::default() }, 20, 20);
+    tracker.update(1000, Hits { n300: 10, ..Hits::default() }, 20, 20, None);
     let clean = tracker.json();
     let ss = number(&clean, "ss");
     assert!((number(&clean, "max") - ss).abs() < 1e-9, "no mistakes yet, so SS is still possible: {clean}");
 
-    tracker.update(2000, Hits { n300: 15, n100: 1, n50: 0, misses: 1 }, 0, 30);
+    tracker.update(2000, Hits { n300: 15, n100: 1, n50: 0, misses: 1 }, 0, 30, None);
     let hurt = tracker.json();
     assert!(number(&hurt, "max") < ss - 1.0, "{hurt}");
     assert!(number(&hurt, "max") > number(&hurt, "pp"));
 
     // The real map has 113 objects; finishing them leaves nothing to gain.
-    tracker.update(9000, Hits { n300: 110, n100: 1, n50: 0, misses: 2 }, 50, 120);
+    tracker.update(9000, Hits { n300: 110, n100: 1, n50: 0, misses: 2 }, 50, 120, None);
     let done = tracker.json();
     assert!((number(&done, "max") - number(&done, "pp")).abs() < 1e-9, "{done}");
     assert!(done.contains("\"graph\":[[1000,") && done.matches(',').count() > 10);

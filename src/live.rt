@@ -156,6 +156,8 @@ pub struct Play {
     pub combo: u16,
     pub max_combo: u16,
     pub counts: [u16; 4], // 300, 100, 50, miss
+    /// The score v1 total shown in game.
+    pub score: u32,
     pub accuracy: f64,
     /// All hit errors of the play so far, in beatmap milliseconds.
     pub errors: Vec<i32>,
@@ -243,6 +245,7 @@ fn read_play<M: Memory>(reader: &mut Reader<'_, M>, addresses: &Addresses, previ
             reader.u16(score + 0x8C).unwrap_or(0),
             reader.u16(score + 0x92).unwrap_or(0),
         ],
+        score: reader.i32(score + 0x78).unwrap_or(0).max(0) as u32,
         accuracy,
         errors,
     })
@@ -459,7 +462,9 @@ impl Session {
             if snapshot.status == STATUS_PLAYING {
                 let [n300, n100, n50, misses] = play.counts;
                 let hits = Hits { n300: u32::from(n300), n100: u32::from(n100), n50: u32::from(n50), misses: u32::from(misses) };
-                self.pp.update(snapshot.play_time, hits, u32::from(play.combo), u32::from(play.max_combo));
+                // Score v1 sharpens the miss estimate; score v2 totals mean something else.
+                let score = Some(play.score).filter(|_| play.mods & (1 << 29) == 0);
+                self.pp.update(snapshot.play_time, hits, u32::from(play.combo), u32::from(play.max_combo), score);
             }
         }
     }

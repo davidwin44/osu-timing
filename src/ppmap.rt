@@ -55,6 +55,8 @@ pub struct Map {
     pub timing_points: Vec<TimingPoint>,
     pub difficulty_points: Vec<DifficultyPoint>,
     pub objects: Vec<HitObject>,
+    /// Break periods as (start, end) in milliseconds.
+    pub breaks: Vec<(f64, f64)>,
 }
 
 impl Map {
@@ -108,6 +110,7 @@ pub fn parse(text: &str) -> Result<Map, String> {
         timing_points: Vec::new(),
         difficulty_points: Vec::new(),
         objects: Vec::new(),
+        breaks: Vec::new(),
     };
     let mut has_ar = false;
     let mut mode = 0;
@@ -149,6 +152,14 @@ pub fn parse(text: &str) -> Result<Map, String> {
                 }
             }
             "[TimingPoints]" => parse_timing_point(&mut map, &mut pending, line),
+            "[Events]" => {
+                let mut fields = line.split(',');
+                if matches!(fields.next().map(str::trim), Some("2") | Some("Break")) {
+                    if let (Some(Ok(start)), Some(Ok(end))) = (fields.next().map(|v| v.trim().parse::<f64>()), fields.next().map(|v| v.trim().parse::<f64>())) {
+                        map.breaks.push((start, start.max(end)));
+                    }
+                }
+            }
             "[HitObjects]" => {
                 if let Some(object) = parse_hit_object(line)? {
                     map.objects.push(object);

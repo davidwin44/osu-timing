@@ -17,6 +17,7 @@ const state = {
   settings: null,
   watch: { type: "searching" },
   latestDetection: 0,
+  live: null,
 };
 
 function fileName(path) {
@@ -264,6 +265,7 @@ function renderResult() {
 }
 
 function render() {
+  renderLive();
   renderWatch();
   renderSetup();
   renderCalibration();
@@ -356,6 +358,92 @@ document.addEventListener("keydown", (event) => {
 });
 document.addEventListener("contextmenu", (event) => event.preventDefault());
 
+// Live dashboard, fed by the memory reader in src/live.rt.
+const LIVE_STATES = {
+  notRunning: ["osu! not running", ""],
+  unavailable: ["Live data not found", "warn"],
+  idle: ["Not playing", ""],
+  playing: ["Playing", "playing"],
+  results: ["Results", "results"],
+};
+
+function signed(value, digits = 1) {
+  return `${value > 0 ? "+" : value < 0 ? "−" : ""}${Math.abs(value).toFixed(digits)}`;
+}
+
+function medianOf(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function renderLive() {
+  const live = state.live;
+  if (!live) return;
+  const [label, tone] = LIVE_STATES[live.state] || LIVE_STATES.idle;
+  $("live-state").textContent = label;
+  $("live-state").className = `chip ${tone}`;
+
+  const map = live.map;
+  let line = "Start osu!stable to see hit errors while you play.";
+  if (live.state === "unavailable") line = live.reason;
+  else if (map) line = `${map.artist ? `${map.artist} – ` : ""}${map.title} [${map.difficulty}]`;
+  else if (live.state !== "notRunning") line = "Pick a map and play to see hit errors.";
+  $("live-map").textContent = line;
+
+  const play = live.play;
+  $("live-play").hidden = !play;
+  if (!play) return;
+
+  // The bar spans the 50 window. Zones are centred on 0.
+  const [w300, w100, w50] = play.windows;
+  const extent = w50 * 1.08;
+  const percent = (ms) => 50 + (Math.max(-extent, Math.min(extent, ms)) / extent) * 50;
+  for (const [name, width] of [["z50", w50], ["z100", w100], ["z300", w300]]) {
+    const zone = document.querySelector(`.errorbar .${name}`);
+    zone.style.left = `${percent(-width)}%`;
+    zone.style.width = `${percent(width) - percent(-width)}%`;
+  }
+  const ticks = $("ticks");
+  ticks.replaceChildren();
+  const recent = play.recent;
+  recent.forEach((error, index) => {
+    const tick = element("div", "tick");
+    const age = recent.length - 1 - index;
+    tick.style.left = `${percent(error)}%`;
+    tick.style.opacity = Math.max(0.12, 1 - age / 40).toFixed(2);
+    tick.style.background = `var(--${error < 0 ? "early" : error > 0 ? "late" : "accent"})`;
+    ticks.append(tick);
+  });
+  const lately = recent.slice(-30);
+  $("mean-marker").hidden = !lately.length;
+  if (lately.length) $("mean-marker").style.left = `${percent(lately.reduce((a, b) => a + b, 0) / lately.length)}%`;
+  $("scale-early").textContent = `−${Math.round(w50)} ms early`;
+  $("scale-late").textContent = `+${Math.round(w50)} ms late`;
+
+  const stats = play.stats;
+  $("t-ur").textContent = stats ? stats.unstableRate.toFixed(1) : "–";
+  $("t-mean").textContent = stats ? `${signed(stats.mean)} ms` : "–";
+  $("t-median").textContent = stats ? `${signed(stats.median)} ms` : "–";
+  $("t-split").textContent = stats && play.hits ? `${Math.round((stats.early * 100) / play.hits)}% / ${Math.round((stats.late * 100) / play.hits)}%` : "–";
+  $("t-combo").textContent = `${play.combo}× / ${play.maxCombo}×`;
+  $("t-acc").textContent = `${play.accuracy.toFixed(2)}%`;
+
+  const calibrated = state.calibration ? medianOf(state.calibration.medians || []) : null;
+  const speed = play.rate !== 1 ? ` at ${play.rate}× speed` : "";
+  $("live-compare").textContent = !stats
+    ? "Hit errors appear as you hit circles."
+    : calibrated === null
+      ? `${play.hits} hits${speed}. Negative errors are early, positive are late.`
+      : `${play.hits} hits${speed}. Your calibration songs have a ${signed(calibrated)} ms median; this play is ${signed(stats.median)} ms.`;
+}
+
+tauri.event.listen("live", (event) => {
+  state.live = JSON.parse(event.payload);
+  renderLive();
+});
+
 tauri.event.listen("watch", (event) => {
   state.watch = JSON.parse(event.payload);
   render();
@@ -380,6 +468,7 @@ tauri.webview.getCurrentWebview().onDragDropEvent((event) => {
 (async () => {
   state.settings = JSON.parse(await invoke("settings"));
   state.watch = JSON.parse(await invoke("watch_status"));
+  state.live = JSON.parse(await invoke("live_status"));
   await refreshCalibration();
   render();
   openPaths(await invoke("launch_paths"));

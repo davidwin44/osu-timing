@@ -1,0 +1,429 @@
+//! Live gameplay data read from osu!stable's memory.
+//!
+//! osu!stable is a 32-bit .NET program. Its JIT-compiled code contains byte
+//! patterns next to the addresses of static fields, so the reader finds those
+//! patterns once and then follows fixed pointer chains. The patterns and
+//! offsets match the ones the tosu project maintains for current osu!stable
+//! builds. Reading is the only operation: nothing is written to the game.
+//!
+//! The platform supplies `Memory`; everything else is here so the Rattle build
+//! and the Windows app share it.
+
+use crate::json::Object;
+
+/// Read access to another process's memory.
+pub trait Memory {
+    /// Committed readable regions as (start, length). With `code_only`, only
+    /// executable regions, where JIT-compiled code and the patterns live.
+    fn regions(&mut self, code_only: bool) -> Vec<(u32, u32)>;
+    /// Fills `buffer` from `address`. Returns false if any byte is unreadable.
+    fn read(&mut self, address: u32, buffer: &mut [u8]) -> bool;
+}
+
+// Game states osu!stable stores in its status field.
+pub const STATUS_PLAYING: i32 = 2;
+pub const STATUS_RESULTS: i32 = 7;
+
+const BASE: &str = "F8 01 74 04 83 65";
+const STATUS: &str = "48 83 F8 04 73 1E";
+const PLAY_TIME: &str = "5E 5F 5D C3 A1 ?? ?? ?? ?? 89 ?? 04";
+const RULESETS: &str = "7D 15 A1 ?? ?? ?? ?? 85 C0";
+
+const CHUNK: usize = 4 * 1024 * 1024;
+const MAX_ERRORS: usize = 20_000;
+/// Hit errors sent to the dashboard per update.
+const RECENT: usize = 300;
+
+/// Addresses of the matched patterns.
+#[derive(Clone, Copy, Debug)]
+pub struct Addresses {
+    pub base: u32,
+    pub status: u32,
+    pub play_time: u32,
+    pub rulesets: u32,
+}
+
+fn pattern(text: &str) -> Vec<Option<u8>> {
+    text.split_whitespace().map(|byte| u8::from_str_radix(byte, 16).ok()).collect()
+}
+
+fn matches_at(data: &[u8], at: usize, pattern: &[Option<u8>]) -> bool {
+    at + pattern.len() <= data.len()
+        && pattern.iter().enumerate().all(|(index, byte)| byte.map_or(true, |value| data[at + index] == value))
+}
+
+/// Finds the four patterns. Returns None until all are found.
+pub fn scan(memory: &mut impl Memory) -> Option<Addresses> {
+    let patterns = [pattern(BASE), pattern(STATUS), pattern(PLAY_TIME), pattern(RULESETS)];
+    let longest = patterns.iter().map(|pattern| pattern.len()).max().unwrap_or(0);
+    for code_only in [true, false] {
+        let mut found: [Option<u32>; 4] = [None; 4];
+        let mut buffer = vec![0_u8; CHUNK + longest];
+        for (start, length) in memory.regions(code_only) {
+            let end = start as u64 + length as u64;
+            let mut position = start as u64;
+            while position < end {
+                let size = ((end - position) as usize).min(CHUNK + longest);
+                if !memory.read(position as u32, &mut buffer[..size]) {
+                    break;
+                }
+                let data = &buffer[..size];
+                for (index, pattern) in patterns.iter().enumerate() {
+                    if found[index].is_some() {
+                        continue;
+                    }
+                    let first = pattern[0];
+                    for at in 0..size.saturating_sub(pattern.len() - 1) {
+                        if first.map_or(true, |value| data[at] == value) && matches_at(data, at, pattern) {
+                            found[index] = Some(position as u32 + at as u32);
+                            break;
+                        }
+                    }
+                }
+                if found.iter().all(Option::is_some) {
+                    let [Some(base), Some(status), Some(play_time), Some(rulesets)] = found else { return None };
+                    return Some(Addresses { base, status: status.wrapping_sub(4), play_time, rulesets });
+                }
+                position += CHUNK as u64;
+            }
+        }
+    }
+    None
+}
+
+/// Typed reads of 32-bit .NET objects.
+pub struct Reader<'a, M: Memory> {
+    pub memory: &'a mut M,
+}
+
+impl<M: Memory> Reader<'_, M> {
+    fn bytes<const N: usize>(&mut self, address: u32) -> Option<[u8; N]> {
+        if address < 0x10000 {
+            return None;
+        }
+        let mut buffer = [0_u8; N];
+        self.memory.read(address, &mut buffer).then_some(buffer)
+    }
+    pub fn u32(&mut self, address: u32) -> Option<u32> {
+        self.bytes::<4>(address).map(u32::from_le_bytes)
+    }
+    pub fn i32(&mut self, address: u32) -> Option<i32> {
+        self.bytes::<4>(address).map(i32::from_le_bytes)
+    }
+    pub fn u16(&mut self, address: u32) -> Option<u16> {
+        self.bytes::<2>(address).map(u16::from_le_bytes)
+    }
+    pub fn f32(&mut self, address: u32) -> Option<f32> {
+        self.bytes::<4>(address).map(f32::from_le_bytes)
+    }
+    pub fn f64(&mut self, address: u32) -> Option<f64> {
+        self.bytes::<8>(address).map(f64::from_le_bytes)
+    }
+    /// Follows a pointer stored at `address`.
+    pub fn pointer(&mut self, address: u32) -> Option<u32> {
+        self.u32(address).filter(|value| *value >= 0x10000)
+    }
+    /// A System.String whose reference is stored at `address`.
+    pub fn string(&mut self, address: u32) -> Option<String> {
+        let object = self.pointer(address)?;
+        let length = self.i32(object + 4)?;
+        if !(0..=4096).contains(&length) {
+            return None;
+        }
+        let mut raw = vec![0_u8; length as usize * 2];
+        if !raw.is_empty() && !self.memory.read(object + 8, &mut raw) {
+            return None;
+        }
+        let units: Vec<u16> = raw.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
+        String::from_utf16(&units).ok()
+    }
+}
+
+#[derive(Clone)]
+pub struct Beatmap {
+    pub md5: String,
+    pub artist: String,
+    pub title: String,
+    pub difficulty: String,
+    pub od: f32,
+}
+
+pub struct Play {
+    pub player: String,
+    pub mods: u32,
+    pub combo: u16,
+    pub max_combo: u16,
+    pub counts: [u16; 4], // 300, 100, 50, miss
+    pub accuracy: f64,
+    /// All hit errors of the play so far, in beatmap milliseconds.
+    pub errors: Vec<i32>,
+}
+
+pub struct Snapshot {
+    pub status: i32,
+    pub play_time: i32,
+    pub beatmap: Option<Beatmap>,
+    pub play: Option<Play>,
+}
+
+/// Reads the game's current state. `known_errors` hit errors are reused from
+/// the previous snapshot of the same play, so each poll reads only new ones.
+pub fn read(memory: &mut impl Memory, addresses: &Addresses, previous: Option<&Play>) -> Option<Snapshot> {
+    let mut reader = Reader { memory };
+    let status_field = reader.pointer(addresses.status)?;
+    let status = reader.i32(status_field)?;
+    let time_field = reader.pointer(addresses.play_time + 5)?;
+    let play_time = reader.i32(time_field).unwrap_or(0);
+    let beatmap = read_beatmap(&mut reader, addresses);
+    let play = if status == STATUS_PLAYING { read_play(&mut reader, addresses, previous) } else { None };
+    Some(Snapshot { status, play_time, beatmap, play })
+}
+
+fn read_beatmap<M: Memory>(reader: &mut Reader<'_, M>, addresses: &Addresses) -> Option<Beatmap> {
+    let holder = reader.pointer(addresses.base.wrapping_sub(0xC))?;
+    let beatmap = reader.pointer(holder)?;
+    let md5 = reader.string(beatmap + 0x6C)?;
+    if md5.len() != 32 {
+        return None;
+    }
+    Some(Beatmap {
+        md5,
+        artist: reader.string(beatmap + 0x18).unwrap_or_default(),
+        title: reader.string(beatmap + 0x24).unwrap_or_default(),
+        difficulty: reader.string(beatmap + 0xAC).unwrap_or_default(),
+        od: reader.f32(beatmap + 0x38).filter(|od| od.is_finite() && (0.0..=11.0).contains(od)).unwrap_or(5.0),
+    })
+}
+
+fn read_play<M: Memory>(reader: &mut Reader<'_, M>, addresses: &Addresses, previous: Option<&Play>) -> Option<Play> {
+    let holder = reader.pointer(addresses.rulesets.wrapping_sub(0xB))?;
+    let ruleset = reader.pointer(holder + 4)?;
+    let gameplay = reader.pointer(ruleset + 0x64)?;
+    let score = reader.pointer(gameplay + 0x38)?;
+    let mods_object = reader.pointer(score + 0x1C)?;
+    let mods = reader.u32(mods_object + 0xC)? ^ reader.u32(mods_object + 0x8)?;
+    let accuracy = reader.pointer(gameplay + 0x48).and_then(|object| reader.f64(object + 0xC)).unwrap_or(0.0);
+
+    // List<int>: items array at +0x4, count at +0xC; array elements start at +0x8.
+    let list = reader.pointer(score + 0x38)?;
+    let items = reader.pointer(list + 4)?;
+    let count = reader.i32(list + 0xC)?;
+    if !(0..=MAX_ERRORS as i32).contains(&count) {
+        return None;
+    }
+    let count = count as usize;
+    let mut errors = match previous {
+        Some(previous) if previous.errors.len() <= count => previous.errors.clone(),
+        _ => Vec::new(),
+    };
+    if errors.len() < count {
+        let mut raw = vec![0_u8; (count - errors.len()) * 4];
+        if !reader.memory.read(items + 8 + errors.len() as u32 * 4, &mut raw) {
+            return None;
+        }
+        for chunk in raw.chunks_exact(4) {
+            let error = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            if !(-10_000..=10_000).contains(&error) {
+                return None;
+            }
+            errors.push(error);
+        }
+    }
+
+    Some(Play {
+        player: reader.string(score + 0x28).unwrap_or_default(),
+        mods,
+        combo: reader.u16(score + 0x94).unwrap_or(0),
+        max_combo: reader.u16(score + 0x68).unwrap_or(0),
+        counts: [
+            reader.u16(score + 0x8A).unwrap_or(0),
+            reader.u16(score + 0x88).unwrap_or(0),
+            reader.u16(score + 0x8C).unwrap_or(0),
+            reader.u16(score + 0x92).unwrap_or(0),
+        ],
+        accuracy,
+        errors,
+    })
+}
+
+const EASY: u32 = 2;
+const HARD_ROCK: u32 = 16;
+const DOUBLE_TIME: u32 = 64;
+const HALF_TIME: u32 = 256;
+const NIGHTCORE: u32 = 512;
+
+pub fn rate(mods: u32) -> f64 {
+    if mods & (DOUBLE_TIME | NIGHTCORE) != 0 {
+        1.5
+    } else if mods & HALF_TIME != 0 {
+        0.75
+    } else {
+        1.0
+    }
+}
+
+/// The 300, 100 and 50 hit windows in real milliseconds.
+pub fn hit_windows(od: f32, mods: u32) -> [f64; 3] {
+    let mut od = od as f64;
+    if mods & HARD_ROCK != 0 {
+        od = (od * 1.4).min(10.0);
+    } else if mods & EASY != 0 {
+        od *= 0.5;
+    }
+    let rate = rate(mods);
+    [(80.0 - 6.0 * od) / rate, (140.0 - 8.0 * od) / rate, (200.0 - 10.0 * od) / rate]
+}
+
+pub struct Stats {
+    pub mean: f64,
+    pub median: f64,
+    pub unstable_rate: f64,
+    pub early: usize,
+    pub late: usize,
+}
+
+/// Statistics of hit errors given in real milliseconds.
+pub fn stats(errors: &[f64]) -> Option<Stats> {
+    let count = errors.len();
+    if count == 0 {
+        return None;
+    }
+    let mean = errors.iter().sum::<f64>() / count as f64;
+    let variance = errors.iter().map(|error| (error - mean) * (error - mean)).sum::<f64>() / count as f64;
+    let mut sorted = errors.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let middle = count / 2;
+    let median = if count % 2 == 0 { (sorted[middle - 1] + sorted[middle]) / 2.0 } else { sorted[middle] };
+    Some(Stats {
+        mean,
+        median,
+        unstable_rate: variance.sqrt() * 10.0,
+        early: errors.iter().filter(|error| **error < 0.0).count(),
+        late: errors.iter().filter(|error| **error > 0.0).count(),
+    })
+}
+
+/// The dashboard message: the game state, the selected or played map, and
+/// the current or just-finished play. `recent` limits the errors sent.
+pub fn dashboard_json(status: i32, play_time: i32, map: Option<&Beatmap>, play: Option<&Play>, recent: usize) -> String {
+    let state = match status {
+        STATUS_PLAYING => "playing",
+        STATUS_RESULTS => "results",
+        _ => "idle",
+    };
+    let mut object = Object::new().string("type", "live").string("state", state).integer("status", status as i64)
+        .integer("time", play_time as i64);
+    object = match map {
+        Some(map) => object.raw("map", &Object::new().string("md5", &map.md5).string("artist", &map.artist)
+            .string("title", &map.title).string("difficulty", &map.difficulty).number("od", map.od as f64).finish()),
+        None => object.raw("map", "null"),
+    };
+    object = match play {
+        Some(play) => object.raw("play", &play_json(play, map.map(|map| map.od).unwrap_or(5.0), recent)),
+        None => object.raw("play", "null"),
+    };
+    object.finish()
+}
+
+fn play_json(play: &Play, od: f32, recent: usize) -> String {
+    let rate = rate(play.mods);
+    let errors: Vec<f64> = play.errors.iter().map(|error| *error as f64 / rate).collect();
+    let windows = hit_windows(od, play.mods);
+    let start = errors.len().saturating_sub(recent);
+    let mut object = Object::new()
+        .string("player", &play.player)
+        .integer("mods", play.mods as i64)
+        .number("rate", rate)
+        .integer("combo", play.combo as i64)
+        .integer("maxCombo", play.max_combo as i64)
+        .raw("counts", &format!("[{},{},{},{}]", play.counts[0], play.counts[1], play.counts[2], play.counts[3]))
+        .number("accuracy", play.accuracy)
+        .numbers("windows", &windows)
+        .integer("hits", errors.len() as i64)
+        .numbers("recent", &errors[start..]);
+    object = match stats(&errors) {
+        Some(stats) => object.raw("stats", &Object::new().number("mean", stats.mean).number("median", stats.median)
+            .number("unstableRate", stats.unstable_rate).integer("early", stats.early as i64).integer("late", stats.late as i64).finish()),
+        None => object.raw("stats", "null"),
+    };
+    object.finish()
+}
+
+pub fn unavailable_json(reason: &str) -> String {
+    Object::new().string("type", "live").string("state", "unavailable").string("reason", reason).finish()
+}
+
+/// Polling state for one osu!stable process. `poll` returns a dashboard
+/// message whenever what the dashboard shows has changed.
+#[derive(Default)]
+pub struct Session {
+    addresses: Option<Addresses>,
+    play: Option<Play>,
+    /// The beatmap the kept play belongs to, for the results screen.
+    play_map: Option<Beatmap>,
+    last: String,
+}
+
+impl Session {
+    /// Whether the patterns were found. Until then, poll rarely: a scan reads
+    /// all of the game's code.
+    pub fn ready(&self) -> bool {
+        self.addresses.is_some()
+    }
+
+    pub fn poll(&mut self, memory: &mut impl Memory) -> Option<String> {
+        if self.addresses.is_none() {
+            // Patterns appear once osu! has compiled the code that holds them.
+            self.addresses = scan(memory);
+            if self.addresses.is_none() {
+                return self.publish(unavailable_json("osu! is running, but its live data was not found yet. Updates to osu! can move it."));
+            }
+        }
+        let addresses = self.addresses?;
+        let Some(mut snapshot) = read(memory, &addresses, self.play.as_ref()) else {
+            self.addresses = None;
+            return None;
+        };
+        match snapshot.play.take() {
+            Some(play) => {
+                // A retry or a new map starts an empty hit error list.
+                if self.play.as_ref().is_some_and(|previous| play.errors.len() < previous.errors.len()) {
+                    self.play = None;
+                }
+                if snapshot.beatmap.is_some() {
+                    self.play_map = snapshot.beatmap.take();
+                }
+                self.play = Some(play);
+            }
+            None if snapshot.status == STATUS_RESULTS => (),
+            None => {
+                self.play = None;
+                self.play_map = None;
+            }
+        }
+        let json = self.json(&snapshot);
+        self.publish(json)
+    }
+
+    fn json(&self, snapshot: &Snapshot) -> String {
+        // Time only matters during a play; elsewhere it would resend every poll.
+        let time = if snapshot.status == STATUS_PLAYING { snapshot.play_time } else { 0 };
+        let map = match &self.play {
+            Some(_) => self.play_map.as_ref().or(snapshot.beatmap.as_ref()),
+            None => snapshot.beatmap.as_ref(),
+        };
+        dashboard_json(snapshot.status, time, map, self.play.as_ref(), RECENT)
+    }
+
+    fn publish(&mut self, json: String) -> Option<String> {
+        if json == self.last {
+            return None;
+        }
+        self.last = json.clone();
+        Some(json)
+    }
+}
+
+pub fn not_running_json() -> String {
+    Object::new().string("type", "live").string("state", "notRunning").finish()
+}

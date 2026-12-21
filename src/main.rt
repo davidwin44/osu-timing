@@ -6,6 +6,8 @@ mod calibration;
 mod history;
 mod json;
 mod library;
+#[allow(dead_code)] // Live memory reading needs Windows; the desktop app uses it.
+mod live;
 mod lzma;
 mod md5;
 mod osudb;

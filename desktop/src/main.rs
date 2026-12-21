@@ -16,6 +16,8 @@ mod history;
 mod json;
 #[path = "../../src/library.rt"]
 mod library;
+#[path = "../../src/live.rt"]
+mod live;
 #[path = "../../src/lzma.rt"]
 mod lzma;
 #[path = "../../src/md5.rt"]
@@ -38,6 +40,8 @@ mod watch;
 
 #[cfg(windows)]
 mod windows_config;
+#[cfg(windows)]
+mod windows_memory;
 
 #[cfg(test)]
 mod tests;
@@ -56,6 +60,8 @@ struct Shared {
     watcher: Mutex<Arc<AtomicBool>>,
     /// The watcher's latest status, for an interface that loads after it was sent.
     status: Arc<Mutex<String>>,
+    /// The live dashboard's latest message, for the same reason.
+    live: Arc<Mutex<String>>,
 }
 
 type Handle<'a> = State<'a, Arc<Shared>>;
@@ -81,6 +87,11 @@ async fn analyze(shared: Handle<'_>, replay: String, map: Option<String>, offset
 #[tauri::command]
 fn watch_status(shared: Handle<'_>) -> String {
     shared.status.lock().unwrap_or_else(|p| p.into_inner()).clone()
+}
+
+#[tauri::command]
+fn live_status(shared: Handle<'_>) -> String {
+    shared.live.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
 #[tauri::command]
@@ -181,6 +192,31 @@ fn start_auto_apply(app: AppHandle, shared: Arc<Shared>) {
     });
 }
 
+/// Reads osu!stable's memory for the live dashboard. `live::Session` does the
+/// work; this loop only attaches to the game process and paces the polls.
+#[cfg(windows)]
+fn start_live(app: AppHandle, shared: Arc<Shared>) {
+    use std::time::Duration;
+    let publish = move |json: String| {
+        *shared.live.lock().unwrap_or_else(|p| p.into_inner()) = json.clone();
+        let _ = app.emit("live", json);
+    };
+    std::thread::spawn(move || loop {
+        let Some(mut process) = windows_memory::find_osu().and_then(windows_memory::Process::open) else {
+            publish(live::not_running_json());
+            std::thread::sleep(Duration::from_secs(2));
+            continue;
+        };
+        let mut session = live::Session::default();
+        while process.running() {
+            if let Some(json) = session.poll(&mut process) {
+                publish(json);
+            }
+            std::thread::sleep(if session.ready() { Duration::from_millis(50) } else { Duration::from_secs(5) });
+        }
+    });
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -190,9 +226,12 @@ fn main() {
                 analysis: Mutex::new(Arc::new(AtomicBool::new(false))),
                 watcher: Mutex::new(Arc::new(AtomicBool::new(false))),
                 status: Arc::new(Mutex::new(String::from(r#"{"type":"searching"}"#))),
+                live: Arc::new(Mutex::new(live::not_running_json())),
             });
             app.manage(Arc::clone(&shared));
             restart_watch(app.handle(), &shared);
+            #[cfg(windows)]
+            start_live(app.handle().clone(), Arc::clone(&shared));
             #[cfg(windows)]
             start_auto_apply(app.handle().clone(), shared);
             Ok(())
@@ -204,6 +243,7 @@ fn main() {
             settings,
             update_settings,
             watch_status,
+            live_status,
             launch_paths
         ])
         .run(tauri::generate_context!())

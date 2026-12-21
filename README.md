@@ -26,6 +26,12 @@ For manual calibration, turn off **Auto-apply universal offset** and use the rec
 
 Timing uses unambiguous circle presses. A song qualifies when the app matches at least 35 circles and at least a third of its circles. Each song has equal weight, and the app withholds a suggestion when timing differs across songs. Each adjustment is limited to 15 ms.
 
+## Live dashboard
+
+While osu!stable is running, the **Live** card shows each hit as you play: a hit-error bar with your 300, 100 and 50 windows for the current map and mods, the average of your last 30 hits, and the play's unstable rate, mean and median error, early/late split, combo and accuracy. After a play it keeps the results until you start another map, and it compares the play with your calibration songs.
+
+The app reads this from osu!stable's memory, the way stream overlays such as tosu do. It only reads: it never writes to the game or sends input. It finds byte patterns in the game's code and follows fixed pointer offsets from there, so an osu! update can move them; the card then says the live data was not found until the patterns are updated in `src/live.rt`. osu!'s rules forbid third-party programs that give an advantage. This display is not an official osu! feature, and its use is at your own risk. [osu! rules](https://osu.ppy.sh/wiki/en/Rules)
+
 ## Build the Windows app
 
 Use the x64 Rust MSVC toolchain and Visual Studio Build Tools with the Windows SDK.
@@ -34,7 +40,7 @@ Use the x64 Rust MSVC toolchain and Visual Studio Build Tools with the Windows S
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-windows.ps1
 ```
 
-The portable executable is `.build/windows/OsuTiming.exe`. It runs as a standard user using the Microsoft Edge WebView2 runtime. The app is a Tauri shell around the Rattle backend in `src/`. The `.rt` modules are written in Rattle's Rust dialect, so Rust's Windows compiler builds them into the app unchanged, while the Rattle compiler builds the same files for the x86-64 Linux command line. `desktop/src/main.rs` only connects them to the web interface in `desktop/ui/`. The one Windows-only piece is `desktop/src/windows_config.rs`, which checks whether osu!stable is running and replaces its settings file for auto-apply.
+The portable executable is `.build/windows/OsuTiming.exe`. It runs as a standard user using the Microsoft Edge WebView2 runtime. The app is a Tauri shell around the Rattle backend in `src/`. The `.rt` modules are written in Rattle's Rust dialect, so Rust's Windows compiler builds them into the app unchanged, while the Rattle compiler builds the same files for the x86-64 Linux command line. `desktop/src/main.rs` only connects them to the web interface in `desktop/ui/`. Two Windows-only pieces stay outside Rattle: `desktop/src/windows_config.rs` checks whether osu!stable is running and replaces its settings file for auto-apply, and `desktop/src/windows_memory.rs` opens the game with read-only access and copies bytes for the live dashboard. The pattern scan, pointer chains and live statistics are in `src/live.rt`.
 
 ## Rattle command line
 

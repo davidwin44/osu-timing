@@ -37,6 +37,32 @@
     </div>
 
     <div class="column">
+      <section class="card live" id="live" aria-live="off">
+        <div class="row">
+          <h2>Live</h2>
+          <span id="live-state" class="chip">osu! not running</span>
+        </div>
+        <p id="live-map" class="muted">Start osu!stable to see hit errors while you play.</p>
+        <div id="live-play" hidden>
+          <div class="errorbar" id="errorbar" role="img" aria-label="Hit error bar">
+            <div class="zone z50"></div><div class="zone z100"></div><div class="zone z300"></div>
+            <div class="center"></div>
+            <div id="ticks"></div>
+            <div id="mean-marker" class="marker" hidden></div>
+          </div>
+          <div class="scale"><span id="scale-early">early</span><span>0 ms</span><span id="scale-late">late</span></div>
+          <div class="tiles">
+            <div class="tile"><span>Unstable rate</span><strong id="t-ur">–</strong></div>
+            <div class="tile"><span>Mean error</span><strong id="t-mean">–</strong></div>
+            <div class="tile"><span>Median</span><strong id="t-median">–</strong></div>
+            <div class="tile"><span>Early / late</span><strong id="t-split">–</strong></div>
+            <div class="tile"><span>Combo</span><strong id="t-combo">–</strong></div>
+            <div class="tile"><span>Accuracy</span><strong id="t-acc">–</strong></div>
+          </div>
+          <p id="live-compare" class="muted"></p>
+        </div>
+      </section>
+
       <section class="card" id="calibration">
         <div class="row">
           <h2>Universal offset</h2>

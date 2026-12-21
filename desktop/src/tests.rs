@@ -126,3 +126,138 @@ fn windows_replacement_waits_for_the_game_and_checks_for_changes() {
     fs::remove_file(path).unwrap();
     fs::remove_dir(directory).unwrap();
 }
+
+/// A fake 32-bit process: one code region holding the four patterns, and a
+/// heap with the objects their pointer chains lead to.
+struct FakeGame {
+    code: (u32, Vec<u8>),
+    heap: (u32, Vec<u8>),
+}
+
+impl crate::live::Memory for FakeGame {
+    fn regions(&mut self, code_only: bool) -> Vec<(u32, u32)> {
+        let mut regions = vec![(self.code.0, self.code.1.len() as u32)];
+        if !code_only {
+            regions.push((self.heap.0, self.heap.1.len() as u32));
+        }
+        regions
+    }
+    fn read(&mut self, address: u32, buffer: &mut [u8]) -> bool {
+        for (start, bytes) in [&self.code, &self.heap] {
+            if address >= *start && (address - start) as usize + buffer.len() <= bytes.len() {
+                let offset = (address - start) as usize;
+                buffer.copy_from_slice(&bytes[offset..offset + buffer.len()]);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl FakeGame {
+    const CODE: u32 = 0x0100_0000;
+    const HEAP: u32 = 0x0200_0000;
+
+    fn put(&mut self, address: u32, bytes: &[u8]) {
+        let (start, data) = if address >= Self::HEAP { (Self::HEAP, &mut self.heap.1) } else { (Self::CODE, &mut self.code.1) };
+        let offset = (address - start) as usize;
+        data[offset..offset + bytes.len()].copy_from_slice(bytes);
+    }
+    fn u32(&mut self, address: u32, value: u32) {
+        self.put(address, &value.to_le_bytes());
+    }
+    fn string(&mut self, address: u32, text: &str) {
+        let units: Vec<u8> = text.encode_utf16().flat_map(|unit| unit.to_le_bytes()).collect();
+        self.u32(address + 4, text.encode_utf16().count() as u32);
+        self.put(address + 8, &units);
+    }
+
+    /// Status 2 (playing) on a map with OD 8, hit errors as given.
+    fn new(errors: &[i32]) -> Self {
+        let mut game = FakeGame { code: (Self::CODE, vec![0x90; 0x2000]), heap: (Self::HEAP, vec![0; 0x10000]) };
+        let (code, heap) = (Self::CODE, Self::HEAP);
+        // Patterns, with the static field addresses the chains read before them.
+        game.put(code + 0x100, &[0xF8, 0x01, 0x74, 0x04, 0x83, 0x65]); // base
+        game.put(code + 0x200, &[0x48, 0x83, 0xF8, 0x04, 0x73, 0x1E]); // status
+        game.put(code + 0x300, &[0x5E, 0x5F, 0x5D, 0xC3, 0xA1, 0, 0, 0, 0, 0x89, 0x00, 0x04]); // play time
+        game.put(code + 0x400, &[0x7D, 0x15, 0xA1, 0, 0, 0, 0, 0x85, 0xC0]); // rulesets
+        game.u32(code + 0x200 - 4, heap + 0x10); // status field address
+        game.u32(heap + 0x10, 2);
+        game.u32(code + 0x300 + 5, heap + 0x20); // play time field address
+        game.u32(heap + 0x20, 12_345);
+        game.u32(code + 0x100 - 0xC, heap + 0x30); // beatmap holder
+        game.u32(heap + 0x30, heap + 0x100);
+        let map = heap + 0x100;
+        game.put(map + 0x38, &8.0_f32.to_le_bytes());
+        for (field, text, at) in [(0x6C, "0123456789abcdef0123456789abcdef", 0x1000), (0x18, "Artist", 0x1100), (0x24, "Title", 0x1200), (0xAC, "Hard", 0x1300)] {
+            game.u32(map + field, heap + at);
+            game.string(heap + at, text);
+        }
+        game.u32(code + 0x400 - 0xB, heap + 0x40); // rulesets holder
+        game.u32(heap + 0x40 + 4, heap + 0x200); // ruleset
+        game.u32(heap + 0x200 + 0x64, heap + 0x300); // gameplay
+        game.u32(heap + 0x300 + 0x38, heap + 0x400); // score
+        game.u32(heap + 0x300 + 0x48, heap + 0x500); // accuracy holder
+        game.put(heap + 0x500 + 0xC, &98.5_f64.to_le_bytes());
+        let score = heap + 0x400;
+        game.u32(score + 0x1C, heap + 0x600); // mods, stored XOR-encoded
+        game.u32(heap + 0x600 + 0x8, 0x1234);
+        game.u32(heap + 0x600 + 0xC, 0x1234 ^ 16); // Hard Rock
+        game.u32(score + 0x28, heap + 0x1400);
+        game.string(heap + 0x1400, "Player");
+        for (offset, value) in [(0x8A, 40_u16), (0x88, 2), (0x8C, 0), (0x92, 1), (0x94, 12), (0x68, 30)] {
+            game.put(score + offset, &value.to_le_bytes());
+        }
+        game.u32(score + 0x38, heap + 0x700); // List<int>
+        game.set_errors(errors);
+        game
+    }
+    fn set_errors(&mut self, errors: &[i32]) {
+        let heap = Self::HEAP;
+        self.u32(heap + 0x700 + 4, heap + 0x800);
+        self.u32(heap + 0x700 + 0xC, errors.len() as u32);
+        for (index, error) in errors.iter().enumerate() {
+            self.put(heap + 0x800 + 8 + index as u32 * 4, &error.to_le_bytes());
+        }
+    }
+}
+
+#[test]
+fn live_reader_follows_the_game_pointers() {
+    use crate::live;
+    let mut game = FakeGame::new(&[-10, 4, 6]);
+    let addresses = live::scan(&mut game).expect("patterns are found");
+    let snapshot = live::read(&mut game, &addresses, None).unwrap();
+    assert_eq!((snapshot.status, snapshot.play_time), (2, 12_345));
+    let map = snapshot.beatmap.unwrap();
+    assert_eq!((map.title.as_str(), map.difficulty.as_str(), map.od), ("Title", "Hard", 8.0));
+    let play = snapshot.play.unwrap();
+    assert_eq!(play.errors, [-10, 4, 6]);
+    assert_eq!(play.counts, [40, 2, 0, 1]);
+    assert_eq!((play.combo, play.max_combo, play.mods, play.accuracy), (12, 30, 16, 98.5));
+    assert_eq!(play.player, "Player");
+    // Hard Rock raises OD 8 to 10: 300s within 20 ms.
+    assert_eq!(live::hit_windows(map.od, play.mods)[0], 20.0);
+}
+
+#[test]
+fn live_session_sends_changes_and_resets_on_retry() {
+    use crate::live::Session;
+    let mut game = FakeGame::new(&[-10, 4, 6]);
+    let mut session = Session::default();
+    let first = session.poll(&mut game).unwrap();
+    assert!(first.contains("\"state\":\"playing\"") && first.contains("\"hits\":3"));
+    assert!(session.ready());
+    assert!(session.poll(&mut game).is_none(), "an unchanged game sends nothing");
+
+    game.set_errors(&[-10, 4, 6, 2]);
+    assert!(session.poll(&mut game).unwrap().contains("\"hits\":4"));
+
+    game.set_errors(&[8]); // A retry starts a new list.
+    let retry = session.poll(&mut game).unwrap();
+    assert!(retry.contains("\"hits\":1") && retry.contains("\"recent\":[8]"), "{retry}");
+
+    game.u32(FakeGame::HEAP + 0x10, crate::live::STATUS_RESULTS as u32);
+    let results = session.poll(&mut game).unwrap();
+    assert!(results.contains("\"state\":\"results\"") && results.contains("\"hits\":1"), "the play stays on the results screen");
+}

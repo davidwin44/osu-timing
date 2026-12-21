@@ -1,0 +1,99 @@
+//! A minimal JSON writer for the messages the desktop interface reads.
+
+pub struct Object {
+    text: String,
+    empty: bool,
+}
+
+impl Object {
+    pub fn new() -> Self {
+        Self { text: String::from("{"), empty: true }
+    }
+
+    fn key(&mut self, key: &str) {
+        if !self.empty {
+            self.text.push(',');
+        }
+        self.empty = false;
+        quote(&mut self.text, key);
+        self.text.push(':');
+    }
+
+    pub fn string(mut self, key: &str, value: &str) -> Self {
+        self.key(key);
+        quote(&mut self.text, value);
+        self
+    }
+
+    pub fn optional_string(self, key: &str, value: Option<&str>) -> Self {
+        match value {
+            Some(value) => self.string(key, value),
+            None => self.raw(key, "null"),
+        }
+    }
+
+    pub fn number(self, key: &str, value: f64) -> Self {
+        let text = if value.is_finite() { format!("{}", value) } else { String::from("null") };
+        self.raw(key, &text)
+    }
+
+    pub fn integer(self, key: &str, value: i64) -> Self {
+        self.raw(key, &value.to_string())
+    }
+
+    pub fn boolean(self, key: &str, value: bool) -> Self {
+        self.raw(key, if value { "true" } else { "false" })
+    }
+
+    pub fn numbers(self, key: &str, values: &[f64]) -> Self {
+        let mut text = String::from("[");
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            text.push_str(&format!("{}", value));
+        }
+        text.push(']');
+        self.raw(key, &text)
+    }
+
+    pub fn strings(self, key: &str, values: &[String]) -> Self {
+        let mut text = String::from("[");
+        for (index, value) in values.iter().enumerate() {
+            if index > 0 {
+                text.push(',');
+            }
+            quote(&mut text, value);
+        }
+        text.push(']');
+        self.raw(key, &text)
+    }
+
+    /// Inserts already-encoded JSON.
+    pub fn raw(mut self, key: &str, value: &str) -> Self {
+        self.key(key);
+        self.text.push_str(value);
+        self
+    }
+
+    pub fn finish(mut self) -> String {
+        self.text.push('}');
+        self.text
+    }
+}
+
+fn quote(out: &mut String, value: &str) {
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}

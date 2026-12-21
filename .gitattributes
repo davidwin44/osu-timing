@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.ico binary
+# Fixtures are hashed and parsed byte for byte.
+tests/fixtures/** binary

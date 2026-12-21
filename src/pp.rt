@@ -1,0 +1,284 @@
+//! Live performance points: the pp of the play so far, the pp it would be
+//! with a full combo, a pp graph, and an explanation for each pp drop.
+
+use std::time::{Duration, Instant};
+
+use crate::json::Object;
+use crate::ppdiff::{Attributes, Mods, Prepared};
+use crate::ppmap::{self, Map};
+use crate::ppperf::{self, Hits};
+
+/// Fewer graph points are sent than kept; drops always keep their points.
+const GRAPH_POINTS: usize = 400;
+const MIN_INTERVAL: Duration = Duration::from_millis(120);
+const MERGE_WINDOW_MS: i32 = 4000;
+
+/// Why pp went down between two updates.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Reason {
+    Miss,
+    SliderBreak,
+    Meh,
+    Ok,
+    BelowFullCombo,
+    EasierSection,
+}
+
+impl Reason {
+    fn label(self) -> &'static str {
+        match self {
+            Reason::Miss => "Miss",
+            Reason::SliderBreak => "Slider break",
+            Reason::Meh => "50",
+            Reason::Ok => "100",
+            Reason::BelowFullCombo => "Combo below full",
+            Reason::EasierSection => "Easier section",
+        }
+    }
+}
+
+pub struct Drop {
+    pub time: i32,
+    pub before: f64,
+    pub after: f64,
+    pub reason: Reason,
+    pub detail: String,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    time: i32,
+    hits: Hits,
+    combo: u32,
+    max_combo: u32,
+    pp: f64,
+}
+
+/// Difficulty and pp for one map, kept while it is selected or played.
+pub struct Tracker {
+    md5: String,
+    map: Option<Map>,
+    prepared: Option<Prepared>,
+    full: Option<Attributes>,
+    ss: f64,
+    /// Time, pp, and the most pp still possible at that time.
+    graph: Vec<(i32, f64, f64)>,
+    drops: Vec<Drop>,
+    last: Option<Sample>,
+    current: Option<ppperf::Performance>,
+    fc: f64,
+    max: f64,
+    computed_at: Option<Instant>,
+    missing: bool,
+}
+
+impl Default for Tracker {
+    fn default() -> Self {
+        Tracker {
+            md5: String::new(),
+            map: None,
+            prepared: None,
+            full: None,
+            ss: 0.0,
+            graph: Vec::new(),
+            drops: Vec::new(),
+            last: None,
+            current: None,
+            fc: 0.0,
+            max: 0.0,
+            computed_at: None,
+            missing: false,
+        }
+    }
+}
+
+impl Tracker {
+    /// The MD5 of a map this tracker still needs the `.osu` text for.
+    pub fn wants(&self, md5: &str) -> bool {
+        !md5.is_empty() && (self.md5 != md5 || (self.map.is_none() && !self.missing))
+    }
+
+    /// Supplies the map's text, or `None` when it could not be found.
+    pub fn provide(&mut self, md5: &str, text: Option<&str>) {
+        *self = Tracker { md5: md5.to_string(), ..Tracker::default() };
+        match text.map(ppmap::parse) {
+            Some(Ok(map)) => self.map = Some(map),
+            _ => self.missing = true,
+        }
+    }
+
+    pub fn md5(&self) -> &str {
+        &self.md5
+    }
+
+    /// Prepares the map for a play with these mods and clears the play state.
+    pub fn start(&mut self, mods: u32) {
+        let mods = Mods { bits: mods };
+        self.graph.clear();
+        self.drops.clear();
+        self.last = None;
+        self.current = None;
+        self.fc = 0.0;
+        self.max = 0.0;
+        self.computed_at = None;
+        let reuse = self.prepared.as_ref().is_some_and(|prepared| prepared.mods.difficulty_bits() == mods.difficulty_bits());
+        if !reuse {
+            self.prepared = self.map.as_ref().map(|map| Prepared::new(map, mods));
+            self.full = self.prepared.as_ref().map(|prepared| prepared.attributes(prepared.objects.len()));
+            self.ss = match (&self.prepared, &self.full) {
+                (Some(prepared), Some(full)) => {
+                    let objects = prepared.objects.len() as u32;
+                    ppperf::calculate(full, mods, Hits { n300: objects, ..Hits::default() }, full.max_combo, None).pp
+                }
+                _ => 0.0,
+            };
+        }
+    }
+
+    /// Records the play's judgements. Returns true when pp was recalculated.
+    /// `score` is the play's score v1 total, which sharpens the miss estimate.
+    pub fn update(&mut self, time: i32, hits: Hits, combo: u32, max_combo: u32, score: Option<u32>) -> bool {
+        let (Some(prepared), Some(full)) = (&self.prepared, &self.full) else { return false };
+        let passed = hits.total() as usize;
+        if passed == 0 {
+            return false;
+        }
+        if let Some(last) = self.last {
+            if last.hits == hits && last.combo == combo && last.max_combo == max_combo {
+                return false;
+            }
+            // Spread work out, but never skip a mistake.
+            let mistake = hits.misses != last.hits.misses || combo < last.combo || hits.n50 != last.hits.n50 || hits.n100 != last.hits.n100;
+            if !mistake && self.computed_at.is_some_and(|at| at.elapsed() < MIN_INTERVAL) {
+                return false;
+            }
+        }
+        let mods = prepared.mods;
+        let attrs = prepared.attributes(passed);
+        let performance = ppperf::calculate(&attrs, mods, hits, max_combo, score);
+
+        // If FC: the rest of the map at the same 100 and 50 rate, without misses.
+        let objects = prepared.objects.len() as u32;
+        let scale = |count: u32| ((f64::from(count) * f64::from(objects) / passed as f64).round() as u32).min(objects);
+        let (n100, n50) = (scale(hits.n100), scale(hits.n50));
+        let n50 = n50.min(objects - n100);
+        let fc_hits = Hits { n300: objects - n100 - n50, n100, n50, misses: 0 };
+        let fc = ppperf::calculate(full, mods, fc_hits, full.max_combo, None).pp;
+        self.fc = fc;
+
+        // The most pp still possible: every remaining object a 300, and the
+        // current combo carried through the rest of the map. At the end of the
+        // map nothing remains, so it equals the play's pp.
+        let remaining = objects.saturating_sub(passed as u32);
+        let remaining_combo = full.max_combo.saturating_sub(attrs.max_combo);
+        let best_combo = max_combo.max(combo + remaining_combo);
+        let best_hits = Hits { n300: hits.n300 + remaining, ..hits };
+        let max = if remaining == 0 { performance.pp } else { ppperf::calculate(full, mods, best_hits, best_combo, None).pp };
+        self.max = max;
+
+        let sample = Sample { time, hits, combo, max_combo, pp: performance.pp };
+        if let Some(previous) = self.last {
+            if sample.pp < previous.pp - 0.005 {
+                self.record_drop(previous, sample, attrs.max_combo);
+            }
+        }
+        self.graph.push((time, performance.pp, max));
+        self.last = Some(sample);
+        self.current = Some(performance);
+        self.computed_at = Some(Instant::now());
+        true
+    }
+
+    fn record_drop(&mut self, previous: Sample, now: Sample, possible_combo: u32) {
+        let (reason, detail) = if now.hits.misses > previous.hits.misses {
+            let count = now.hits.misses - previous.hits.misses;
+            let what = if count == 1 { String::from("A miss") } else { format!("{} misses", count) };
+            (Reason::Miss, format!("{} broke a {}× combo. Misses cut aim and speed pp the hardest.", what, previous.combo))
+        } else if now.combo < previous.combo {
+            (Reason::SliderBreak, format!("Combo fell from {}× to {}× without a miss: a slider tick or end was missed.", previous.combo, now.combo))
+        } else if now.hits.n50 > previous.hits.n50 {
+            (Reason::Meh, String::from("A 50 lowered accuracy, which scales every part of pp."))
+        } else if now.hits.n100 > previous.hits.n100 {
+            (Reason::Ok, String::from("A 100 lowered accuracy, which scales every part of pp."))
+        } else if now.max_combo < possible_combo.saturating_sub(now.hits.misses) {
+            (Reason::BelowFullCombo, format!(
+                "Your best combo ({}×) is below the {}× possible so far. pp counts lost combo as likely slider breaks, so it slips as the map continues.",
+                now.max_combo, possible_combo
+            ))
+        } else {
+            (Reason::EasierSection, String::from("These notes are easier than the map so far, so the map's difficulty estimate dropped slightly."))
+        };
+        if let Some(last) = self.drops.last_mut() {
+            let continues = last.reason == reason && now.time - last.time <= MERGE_WINDOW_MS && reason != Reason::Miss && reason != Reason::SliderBreak;
+            if continues || (reason == Reason::BelowFullCombo && last.reason == Reason::BelowFullCombo) {
+                last.after = now.pp;
+                last.detail = detail;
+                return;
+            }
+        }
+        self.drops.push(Drop { time: now.time, before: previous.pp, after: now.pp, reason, detail });
+    }
+
+    pub fn json(&self) -> String {
+        let mut object = Object::new().boolean("found", self.map.is_some());
+        if let Some(full) = &self.full {
+            object = object.number("stars", full.stars).number("ss", self.ss).integer("maxCombo", full.max_combo as i64);
+        }
+        if let Some(performance) = &self.current {
+            object = object
+                .number("pp", performance.pp)
+                .number("fc", self.fc)
+                .number("max", self.max)
+                .raw("parts", &Object::new().number("aim", performance.aim).number("speed", performance.speed)
+                    .number("accuracy", performance.accuracy).number("reading", performance.reading).number("flashlight", performance.flashlight)
+                    .number("effectiveMisses", performance.effective_miss_count).finish());
+        }
+        object = object.raw("graph", &graph_json(&self.graph, &self.drops));
+        let mut drops = String::from("[");
+        for (index, drop) in self.drops.iter().enumerate() {
+            if index > 0 {
+                drops.push(',');
+            }
+            drops.push_str(&Object::new().integer("time", drop.time as i64).number("before", drop.before).number("after", drop.after)
+                .string("reason", drop.reason.label()).string("detail", &drop.detail).finish());
+        }
+        drops.push(']');
+        object.raw("drops", &drops).finish()
+    }
+}
+
+/// Up to `GRAPH_POINTS` evenly spaced points, plus every point a drop starts or ends at.
+fn graph_json(graph: &[(i32, f64, f64)], drops: &[Drop]) -> String {
+    let step = (graph.len() / GRAPH_POINTS).max(1);
+    let mut text = String::from("[");
+    let mut first = true;
+    for (index, (time, pp, max)) in graph.iter().enumerate() {
+        let keep = index % step == 0 || index + 1 == graph.len() || drops.iter().any(|drop| drop.time == *time);
+        if !keep {
+            continue;
+        }
+        if !first {
+            text.push(',');
+        }
+        first = false;
+        text.push_str(&format!("[{},{:.2},{:.2}]", time, pp, max));
+    }
+    text.push(']');
+    text
+}
+
+/// Stars and pp of a whole map for the command line.
+#[allow(dead_code)] // Used by the Rattle command line, not the desktop app.
+pub fn summary(text: &str, mods: u32) -> Result<String, String> {
+    let map = ppmap::parse(text)?;
+    let mods = Mods { bits: mods };
+    let prepared = Prepared::new(&map, mods);
+    let objects = prepared.objects.len() as u32;
+    let full = prepared.attributes(prepared.objects.len());
+    let mut lines = format!("{:.2} stars, {} objects, {}x max combo\n", full.stars, objects, full.max_combo);
+    for (label, n100) in [("SS", 0_u32), ("~99%", objects / 66), ("~95%", objects * 3 / 40)] {
+        let hits = Hits { n300: objects - n100, n100, n50: 0, misses: 0 };
+        lines.push_str(&format!("{:<5} {:.2}pp\n", label, ppperf::calculate(&full, mods, hits, full.max_combo, None).pp));
+    }
+    Ok(lines)
+}

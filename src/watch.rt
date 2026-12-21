@@ -1,0 +1,140 @@
+//! Detects finished plays by polling osu!stable's `Data/r` replay folder.
+//!
+//! Polling works the same on Windows and inside WSL, where Linux file
+//! notifications never arrive for changes Windows makes.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use crate::library::{has_extension, read_limited};
+use crate::replay::{self, TICKS_PER_SECOND};
+
+const POLL: Duration = Duration::from_millis(1000);
+const STEP: Duration = Duration::from_millis(100);
+const RETRY_WINDOW: Duration = Duration::from_secs(6);
+// A score is written near completion. A short window skips old and downloaded
+// replays while tolerating pauses around the result screen and clock skew.
+const RECENT_TICKS: u64 = 180 * TICKS_PER_SECOND;
+const FUTURE_TICKS: u64 = 30 * TICKS_PER_SECOND;
+
+pub enum Event {
+    /// The replay folders that exist and are being watched.
+    Status(Vec<PathBuf>),
+    Replay { path: PathBuf, ticks: u64 },
+}
+
+pub fn replay_folder(root: &Path) -> PathBuf {
+    root.join("Data").join("r")
+}
+
+type Stamp = (u64, Option<SystemTime>);
+
+struct Folder {
+    path: PathBuf,
+    known: Option<HashMap<PathBuf, Stamp>>,
+}
+
+struct Pending {
+    stamp: Stamp,
+    since: Instant,
+}
+
+pub fn run(roots: &[PathBuf], player: &str, stop: &AtomicBool, mut emit: impl FnMut(Event)) {
+    let mut folders: Vec<Folder> = Vec::new();
+    for root in roots {
+        let path = replay_folder(root);
+        if !folders.iter().any(|folder| folder.path == path) {
+            folders.push(Folder { path, known: None });
+        }
+    }
+    let mut pending: HashMap<PathBuf, Pending> = HashMap::new();
+    let mut watching: Option<Vec<PathBuf>> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let mut present = Vec::new();
+        for folder in &mut folders {
+            let Some(listing) = list(&folder.path) else {
+                folder.known = None;
+                continue;
+            };
+            present.push(folder.path.clone());
+            let Some(known) = &mut folder.known else {
+                // Replays saved before the app started are not new plays.
+                folder.known = Some(listing);
+                continue;
+            };
+            for (path, stamp) in &listing {
+                if known.get(path) != Some(stamp) {
+                    let since = pending.get(path).map(|entry| entry.since).unwrap_or_else(Instant::now);
+                    pending.insert(path.clone(), Pending { stamp: *stamp, since });
+                }
+            }
+            *known = listing;
+        }
+        if watching.as_ref() != Some(&present) {
+            emit(Event::Status(present.clone()));
+            watching = Some(present);
+        }
+
+        let mut finished = Vec::new();
+        for (path, entry) in &pending {
+            let current = folders.iter().filter_map(|folder| folder.known.as_ref()).find_map(|known| known.get(path));
+            if current != Some(&entry.stamp) {
+                continue; // Still being written: wait for a poll where it is unchanged.
+            }
+            match inspect(path, player) {
+                Ok(Some(ticks)) => {
+                    emit(Event::Replay { path: path.clone(), ticks });
+                    finished.push(path.clone());
+                }
+                Ok(None) => finished.push(path.clone()),
+                Err(_) if entry.since.elapsed() < RETRY_WINDOW => (),
+                Err(_) => finished.push(path.clone()),
+            }
+        }
+        for path in finished {
+            pending.remove(&path);
+        }
+        // Drop files that vanished while pending.
+        pending.retain(|path, _| path.exists());
+
+        let started = Instant::now();
+        while started.elapsed() < POLL && !stop.load(Ordering::Relaxed) {
+            std::thread::sleep(STEP);
+        }
+    }
+}
+
+fn list(folder: &Path) -> Option<HashMap<PathBuf, Stamp>> {
+    let mut files = HashMap::new();
+    for entry in fs::read_dir(folder).ok()?.flatten() {
+        let path = entry.path();
+        if !has_extension(&path, "osr") {
+            continue;
+        }
+        let Ok(metadata) = entry.metadata() else { continue };
+        if metadata.is_file() {
+            files.insert(path, (metadata.len(), metadata.modified().ok()));
+        }
+    }
+    Some(files)
+}
+
+/// Returns the play time of a recent osu!standard replay by `player`.
+/// Errors mean the file may still be incomplete.
+fn inspect(path: &Path, player: &str) -> Result<Option<u64>, String> {
+    let data = read_limited(path, replay::FILE_LIMIT)?;
+    let replay = match replay::parse(&data) {
+        Ok(replay) => replay,
+        Err(error) if error.contains("incomplete") => return Err(error),
+        Err(_) => return Ok(None),
+    };
+    let now = replay::now_ticks();
+    let stamp = replay.played_at_ticks;
+    let recent = stamp.saturating_add(RECENT_TICKS) >= now && stamp <= now + FUTURE_TICKS;
+    let mine = player.trim().is_empty() || replay.player.trim().eq_ignore_ascii_case(player.trim());
+    Ok(if recent && mine { Some(stamp) } else { None })
+}

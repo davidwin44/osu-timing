@@ -1,0 +1,66 @@
+//! Watch settings saved between runs.
+
+use std::path::PathBuf;
+
+use crate::storage::{self, Loaded};
+
+const FILE: &str = "settings.txt";
+
+#[derive(Clone)]
+pub struct Settings {
+    pub enabled: bool,
+    pub auto_apply: bool,
+    /// An osu!stable folder outside the default location.
+    pub folder: Option<PathBuf>,
+    /// Only replays by this player are detected, when set.
+    pub player: String,
+    /// The folder of the osu!stable client last seen running.
+    pub detected: Option<PathBuf>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { enabled: true, auto_apply: true, folder: None, player: String::new(), detected: None }
+    }
+}
+
+impl Settings {
+    pub fn load() -> (Settings, Option<String>) {
+        match storage::load(FILE) {
+            Loaded::Missing => (Settings::default(), None),
+            Loaded::Failed(message) => (Settings::default(), Some(message)),
+            Loaded::Text(text) => (Settings::parse(&text), None),
+        }
+    }
+
+    pub fn parse(text: &str) -> Settings {
+        let mut settings = Settings::default();
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            match key {
+                "enabled" => settings.enabled = value != "false",
+                "autoApply" => settings.auto_apply = value != "false",
+                "folder" if !value.is_empty() => settings.folder = Some(PathBuf::from(value)),
+                "player" => settings.player = value.trim().to_string(),
+                "detected" if !value.is_empty() => settings.detected = Some(PathBuf::from(value)),
+                _ => (),
+            }
+        }
+        settings
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        let folder = self.folder.as_ref().map(|folder| folder.display().to_string()).unwrap_or_default();
+        let player: String = self.player.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let detected = self.detected.as_ref().map(|folder| folder.display().to_string()).unwrap_or_default();
+        storage::save(
+            FILE,
+            &format!("enabled={}\nautoApply={}\nfolder={}\nplayer={}\ndetected={}\n", self.enabled, self.auto_apply, folder, player, detected),
+        )
+    }
+}
+
+/// osu!stable's default install folder on Windows.
+pub fn default_root() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|local| PathBuf::from(local).join("osu!"))
+}

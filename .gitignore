@@ -1,0 +1,4 @@
+/.build/
+/desktop/target/
+/desktop/gen/
+__pycache__/

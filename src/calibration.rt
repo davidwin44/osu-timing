@@ -1,0 +1,52 @@
+use crate::timing::{CENTERED_MS, Matches};
+
+pub const MIN_SONGS: usize = 3;
+const MIN_CIRCLES: usize = 35;
+const MAX_STEP_MS: f64 = 15.0;
+
+pub enum Advice {
+    Collecting,
+    Centered,
+    Mixed,
+    Adjust { median: f64, delta: i32, target: Option<i32> },
+}
+
+pub fn enough_circles(hits: &Matches) -> bool {
+    hits.errors.len() >= MIN_CIRCLES && hits.errors.len() * 3 >= hits.circles
+}
+
+/// osu!stable shifts timing differently at other playback rates, so only
+/// normal-speed plays measure the universal offset.
+pub fn supports_rate(rate: f64) -> bool {
+    rate == 1.0
+}
+
+pub fn recommend(song_medians: &[f64], current: Option<i32>) -> Advice {
+    let count = song_medians.len();
+    if count < MIN_SONGS {
+        return Advice::Collecting;
+    }
+
+    let mut sorted = song_medians.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let middle = count / 2;
+    let median = if count % 2 == 0 { (sorted[middle - 1] + sorted[middle]) * 0.5 } else { sorted[middle] };
+
+    if median.abs() <= CENTERED_MS {
+        let aligned = sorted.iter().filter(|value| value.abs() <= 5.0).count();
+        return if aligned * 4 >= count * 3 { Advice::Centered } else { Advice::Mixed };
+    }
+
+    let tolerance = (median.abs() * 0.5).max(6.0);
+    let aligned = sorted.iter().filter(|value| {
+        **value * median.signum() > CENTERED_MS && (**value - median).abs() <= tolerance
+    }).count();
+    if aligned * 4 < count * 3 {
+        return Advice::Mixed;
+    }
+
+    // Raising the universal offset increases the measured hit error.
+    let delta = (-median).clamp(-MAX_STEP_MS, MAX_STEP_MS).round() as i32;
+    let target = current.map(|value| value.saturating_add(delta));
+    Advice::Adjust { median, delta, target }
+}

@@ -1,0 +1,130 @@
+//! Reader for osu!stable `.osr` replays.
+
+use crate::lzma;
+
+pub const FILE_LIMIT: usize = 32 * 1024 * 1024;
+const FRAMES_LIMIT: usize = 64 * 1024 * 1024;
+const LAZER_VERSION: u32 = 30_000_000;
+
+// NF, EZ, TD, HD, HR, SD, DT, HT, NC, FL, SO, PF and ScoreV2 keep the
+// relationship between taps and the beatmap's timing.
+const SUPPORTED_MODS: u32 = 0x577f | (1 << 29);
+const EASY: u32 = 2;
+const HARD_ROCK: u32 = 16;
+const DOUBLE_TIME: u32 = 64;
+const HALF_TIME: u32 = 256;
+const NIGHTCORE: u32 = 512;
+
+const UNIX_EPOCH_TICKS: u64 = 621_355_968_000_000_000;
+pub const TICKS_PER_SECOND: u64 = 10_000_000;
+
+/// The current time in the .NET ticks that replays use for their timestamp.
+pub fn now_ticks() -> u64 {
+    let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH_TICKS + (since.as_nanos() / 100) as u64
+}
+
+pub struct Replay<'a> {
+    pub hash: &'a str,
+    pub player: &'a str,
+    pub played_at_ticks: u64,
+    frames: &'a [u8],
+    mods: u32,
+}
+
+pub struct Mods {
+    pub rate: f64,
+    pub hard_rock: bool,
+    pub easy: bool,
+}
+
+pub fn parse(bytes: &[u8]) -> Result<Replay<'_>, String> {
+    let mut reader = Reader { rest: bytes };
+    if reader.take(1)?[0] != 0 {
+        return Err("This tool supports osu!standard replays.".into());
+    }
+    let version = reader.read_u32()?;
+    if version >= LAZER_VERSION {
+        return Err("This replay is from osu!lazer. Only osu!stable replays are supported.".into());
+    }
+    let hash = reader.read_string()?;
+    if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("The replay has no valid beatmap hash.".into());
+    }
+
+    let player = reader.read_string()?;
+    reader.read_string()?; // Replay hash
+    reader.take(19)?; // Judgement counts, score, combo, and perfect flag
+    let mods = reader.read_u32()?;
+    reader.read_string()?; // Life graph
+    let ticks = reader.take(8)?;
+    let played_at_ticks = u64::from_le_bytes([ticks[0], ticks[1], ticks[2], ticks[3], ticks[4], ticks[5], ticks[6], ticks[7]]);
+    let frame_length = reader.read_u32()? as usize;
+    if frame_length == 0 {
+        return Err("This score export contains no replay frames.".into());
+    }
+    let frames = reader.take(frame_length)?;
+    Ok(Replay { hash, player, played_at_ticks, frames, mods })
+}
+
+impl Replay<'_> {
+    pub fn mods(&self) -> Result<Mods, String> {
+        let flags = self.mods;
+        if flags & !SUPPORTED_MODS != 0 {
+            return Err("The replay uses an unsupported mod. Try a no-mod play.".into());
+        }
+        let rate = if flags & (DOUBLE_TIME | NIGHTCORE) != 0 {
+            1.5
+        } else if flags & HALF_TIME != 0 {
+            0.75
+        } else {
+            1.0
+        };
+        Ok(Mods { rate, hard_rock: flags & HARD_ROCK != 0, easy: flags & EASY != 0 })
+    }
+
+    /// Decompresses the cursor and key frames into osu!'s `time|x|y|keys` text.
+    pub fn frames(&self) -> Result<String, String> {
+        let bytes = lzma::decompress(self.frames, FRAMES_LIMIT)?;
+        String::from_utf8(bytes).map_err(|_| "The decoded replay has invalid text.".into())
+    }
+}
+
+struct Reader<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        if length > self.rest.len() {
+            return Err("The replay file is incomplete.".into());
+        }
+        let (value, rest) = self.rest.split_at(length);
+        self.rest = rest;
+        Ok(value)
+    }
+
+    fn read_u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn read_string(&mut self) -> Result<&'a str, String> {
+        match self.take(1)?[0] {
+            0 => return Ok(""),
+            11 => (),
+            _ => return Err("The replay has an invalid string field.".into()),
+        }
+
+        let mut length = 0_usize;
+        for shift in [0, 7, 14, 21, 28] {
+            let next = self.take(1)?[0];
+            length |= ((next & 127) as usize) << shift;
+            if next < 128 {
+                let value = self.take(length)?;
+                return std::str::from_utf8(value).map_err(|_| "The replay has invalid text.".into());
+            }
+        }
+        Err("The replay has an invalid string length.".into())
+    }
+}

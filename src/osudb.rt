@@ -1,0 +1,126 @@
+//! Reader for osu!stable's `osu!.db` beatmap index.
+//!
+//! Only the fields this tool needs are kept: each difficulty's MD5, where its
+//! `.osu` file lives, and the local and online offsets that shift its timing.
+
+use std::collections::HashMap;
+
+pub struct Entry {
+    pub folder: String,
+    pub file: String,
+    pub local_offset: i16,
+    pub online_offset: i16,
+}
+
+// Versions where the stored layout changes.
+const FLOAT_DIFFICULTY: u32 = 20140609;
+const NO_ENTRY_SIZE: u32 = 20191106;
+const FLOAT_STAR_RATINGS: u32 = 20250107;
+
+pub fn parse(bytes: &[u8]) -> Result<HashMap<String, Entry>, String> {
+    let mut reader = Reader { data: bytes, position: 0 };
+    let version = reader.u32()?;
+    reader.skip(4 + 1 + 8)?; // Folder count, account unlocked, unlock date
+    reader.string()?; // Player name
+    let count = reader.u32()? as usize;
+    if count > bytes.len() / 40 {
+        return Err("osu!.db has an invalid beatmap count.".into());
+    }
+
+    let mut entries = HashMap::with_capacity(count);
+    for _ in 0..count {
+        if version < NO_ENTRY_SIZE {
+            reader.skip(4)?;
+        }
+        for _ in 0..7 {
+            reader.string()?; // Artist, title, creator, difficulty, and audio names
+        }
+        let hash = reader.string()?.to_ascii_lowercase();
+        let file = reader.string()?.to_owned();
+        reader.skip(1 + 2 + 2 + 2 + 8)?; // Status, object counts, modification time
+        reader.skip(if version < FLOAT_DIFFICULTY { 4 } else { 16 })?; // AR, CS, HP, OD
+        reader.skip(8)?; // Slider velocity
+        if version >= FLOAT_DIFFICULTY {
+            let pair = if version >= FLOAT_STAR_RATINGS { 10 } else { 14 };
+            for _ in 0..4 {
+                let ratings = reader.u32()? as usize;
+                reader.skip(ratings.checked_mul(pair).ok_or("osu!.db is invalid.")?)?;
+            }
+        }
+        reader.skip(4 + 4 + 4)?; // Drain time, total time, preview time
+        let timing_points = reader.u32()? as usize;
+        reader.skip(timing_points.checked_mul(17).ok_or("osu!.db is invalid.")?)?;
+        reader.skip(4 + 4 + 4 + 4)?; // Difficulty, beatmap, and thread IDs, grades
+        let local_offset = reader.i16()?;
+        reader.skip(4 + 1)?; // Stack leniency, mode
+        reader.string()?; // Source
+        reader.string()?; // Tags
+        let online_offset = reader.i16()?;
+        reader.string()?; // Title font
+        reader.skip(1 + 8 + 1)?; // Unplayed, last played, osz2
+        let folder = reader.string()?.to_owned();
+        reader.skip(8 + 5)?; // Last checked, override flags
+        if version < FLOAT_DIFFICULTY {
+            reader.skip(2)?;
+        }
+        reader.skip(4 + 1)?; // Last modification, mania scroll speed
+        if hash.len() == 32 {
+            entries.insert(hash, Entry { folder, file, local_offset, online_offset });
+        }
+    }
+
+    // Only the user permissions remain. Anything else means the layout was misread.
+    if bytes.len() - reader.position != 4 {
+        return Err("osu!.db uses a layout this tool does not recognize.".into());
+    }
+    Ok(entries)
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    position: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self.position.checked_add(length).filter(|end| *end <= self.data.len());
+        let Some(end) = end else {
+            return Err("osu!.db is incomplete.".into());
+        };
+        let value = &self.data[self.position..end];
+        self.position = end;
+        Ok(value)
+    }
+
+    fn skip(&mut self, length: usize) -> Result<(), String> {
+        self.take(length).map(|_| ())
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn i16(&mut self) -> Result<i16, String> {
+        let b = self.take(2)?;
+        Ok(i16::from_le_bytes([b[0], b[1]]))
+    }
+
+    fn string(&mut self) -> Result<&'a str, String> {
+        match self.take(1)?[0] {
+            0 => return Ok(""),
+            11 => (),
+            _ => return Err("osu!.db has an invalid text field.".into()),
+        }
+        let mut length = 0_usize;
+        for shift in [0, 7, 14, 21, 28] {
+            let next = self.take(1)?[0];
+            length |= ((next & 127) as usize) << shift;
+            if next < 128 {
+                let value = self.take(length)?;
+                return std::str::from_utf8(value).map_err(|_| "osu!.db has invalid text.".into());
+            }
+        }
+        Err("osu!.db has an invalid text length.".into())
+    }
+}

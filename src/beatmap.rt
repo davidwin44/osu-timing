@@ -1,0 +1,113 @@
+use crate::replay::Mods;
+
+pub struct Beatmap {
+    pub title: String,
+    pub artist: String,
+    pub difficulty: String,
+    pub set_id: Option<i32>,
+    pub objects: Vec<HitObject>,
+    pub spinners: Vec<(i64, i64)>,
+    pub radius: f64,
+    pub window: i64,
+}
+
+pub struct HitObject {
+    pub time: i64,
+    pub x: f64,
+    pub y: f64,
+    pub circle: bool,
+}
+
+pub fn parse(text: &str, mods: &Mods) -> Result<Beatmap, String> {
+    let mut section = "";
+    let mut title = "Untitled beatmap";
+    let mut artist = "";
+    let mut difficulty = "";
+    let mut set_id = None;
+    let mut size = 5.0_f64;
+    let mut od = 5.0_f64;
+    let mut mode = "0";
+    let mut objects = Vec::new();
+    let mut spinners = Vec::new();
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if !text.starts_with("osu file format v") {
+        return Err("Select a valid .osu beatmap file.".into());
+    }
+
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+        if section == "[HitObjects]" {
+            let mut fields = line.split(',');
+            let x = number(next(&mut fields)?)?;
+            let mut y = number(next(&mut fields)?)?;
+            let time = timestamp(next(&mut fields)?)?;
+            let flags = next(&mut fields)?.parse::<u32>().map_err(|_| "Invalid beatmap object type.")?;
+            if flags & 8 != 0 {
+                let end = timestamp(next(&mut fields)?)?;
+                spinners.push((time, end));
+            } else if flags & 3 != 0 {
+                if mods.hard_rock {
+                    y = 384.0 - y;
+                }
+                objects.push(HitObject { time, x, y, circle: flags & 1 != 0 });
+            }
+        } else if let Some((key, value)) = line.split_once(':') {
+            let key = key.trim();
+            let value = value.trim();
+            match (section, key) {
+                ("[General]", "Mode") => mode = value,
+                ("[Metadata]", "Title") => title = value,
+                ("[Metadata]", "Artist") => artist = value,
+                ("[Metadata]", "Version") => difficulty = value,
+                ("[Metadata]", "BeatmapSetID") => set_id = value.parse::<i32>().ok().filter(|id| *id > 0),
+                ("[Difficulty]", "CircleSize") => size = number(value)?,
+                ("[Difficulty]", "OverallDifficulty") => od = number(value)?,
+                _ => (),
+            }
+        }
+    }
+
+    if mode != "0" {
+        return Err("The beatmap must be an osu!standard difficulty.".into());
+    }
+    if !objects.iter().any(|object| object.circle) {
+        return Err("This difficulty contains no circles to measure.".into());
+    }
+    objects.sort_by_key(|object| object.time);
+    spinners.sort_by_key(|spinner| spinner.0);
+
+    if mods.hard_rock {
+        size *= 1.3;
+        od *= 1.4;
+    } else if mods.easy {
+        size *= 0.5;
+        od *= 0.5;
+    }
+    let radius = 54.4 - 4.48 * size.clamp(0.0, 10.0);
+    let window = (200.0 - 10.0 * od.clamp(0.0, 10.0)) as i64 - 1;
+    Ok(Beatmap { title: title.into(), artist: artist.into(), difficulty: difficulty.into(), set_id, objects, spinners, radius, window })
+}
+
+fn next<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<&'a str, String> {
+    fields.next().ok_or_else(|| "The beatmap has an incomplete hit object.".into())
+}
+
+fn number(value: &str) -> Result<f64, String> {
+    let value = value.trim().parse::<f64>().map_err(|_| "Invalid number in beatmap.")?;
+    if !value.is_finite() || value.abs() > 100_000.0 {
+        return Err("Invalid number in beatmap.".into());
+    }
+    Ok(value)
+}
+
+fn timestamp(value: &str) -> Result<i64, String> {
+    let time = value.trim().parse::<i32>().map_err(|_| "Invalid beatmap timestamp.")?;
+    Ok(i64::from(time))
+}

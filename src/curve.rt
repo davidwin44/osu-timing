@@ -1,0 +1,368 @@
+//! Slider paths: positions in f32 like osu!, and the curve approximations
+//! osu! uses for linear, perfect-circle, Bézier and Catmull sliders.
+//!
+//! Ported from rosu-map (MIT License, Copyright (c) 2024 MaxOhn; see licenses/rosu-map.txt), which
+//! follows osu!lazer. Arithmetic order and f32/f64 conversions are kept so
+//! results match the reference to floating-point precision.
+
+use std::f64::consts::PI;
+
+const BEZIER_TOLERANCE: f32 = 0.25;
+const CATMULL_DETAIL: usize = 50;
+const CIRCULAR_ARC_TOLERANCE: f32 = 0.1;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Pos {
+    pub x: f32,
+    pub y: f32,
+}
+
+impl Pos {
+    pub const fn new(x: f32, y: f32) -> Self {
+        Self { x, y }
+    }
+    pub fn add(self, other: Pos) -> Pos {
+        Pos::new(self.x + other.x, self.y + other.y)
+    }
+    pub fn sub(self, other: Pos) -> Pos {
+        Pos::new(self.x - other.x, self.y - other.y)
+    }
+    pub fn mul(self, value: f32) -> Pos {
+        Pos::new(self.x * value, self.y * value)
+    }
+    pub fn div(self, value: f32) -> Pos {
+        Pos::new(self.x / value, self.y / value)
+    }
+    pub fn dot(self, other: Pos) -> f32 {
+        (self.x * other.x) + (self.y * other.y)
+    }
+    pub fn length_squared(self) -> f32 {
+        self.dot(self)
+    }
+    pub fn length(self) -> f32 {
+        f64::from(self.x * self.x + self.y * self.y).sqrt() as f32
+    }
+    pub fn distance(self, other: Pos) -> f32 {
+        self.sub(other).length()
+    }
+    pub fn normalize(self) -> Pos {
+        let scale = 1.0 / self.length();
+        Pos::new(self.x * scale, self.y * scale)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spline {
+    Catmull,
+    Bezier,
+    Linear,
+    Perfect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ControlPoint {
+    pub pos: Pos,
+    pub kind: Option<Spline>,
+}
+
+/// A slider path as connected points with their cumulative lengths.
+#[derive(Clone, Debug)]
+pub struct Curve {
+    path: Vec<Pos>,
+    lengths: Vec<f64>,
+}
+
+impl Curve {
+    pub fn new(points: &[ControlPoint], expected_len: Option<f64>) -> Curve {
+        let mut path = Vec::new();
+        let mut optimized_len = 0.0;
+        calculate_path(points, &mut path, &mut optimized_len);
+        let lengths = calculate_length(&mut path, expected_len, optimized_len);
+        Curve { path, lengths }
+    }
+
+    pub fn dist(&self) -> f64 {
+        self.lengths.last().copied().unwrap_or(0.0)
+    }
+
+    /// The position at `progress` (0 to 1) along the path, relative to the head.
+    pub fn position_at(&self, progress: f64) -> Pos {
+        let d = progress.clamp(0.0, 1.0) * self.dist();
+        let i = match self.lengths.binary_search_by(|len| len.partial_cmp(&d).unwrap_or(std::cmp::Ordering::Equal)) {
+            Ok(i) => i,
+            Err(i) => i,
+        };
+        self.interpolate(i, d)
+    }
+
+    fn interpolate(&self, i: usize, d: f64) -> Pos {
+        if self.path.is_empty() {
+            return Pos::default();
+        }
+        if i == 0 {
+            return self.path[0];
+        }
+        if i >= self.path.len() {
+            return self.path[self.path.len() - 1];
+        }
+        let p1 = self.path[i];
+        let p0 = self.path[i - 1];
+        let d0 = self.lengths[i - 1];
+        let d1 = self.lengths[i];
+        if (d0 - d1).abs() <= f64::EPSILON {
+            return p0;
+        }
+        let w = (d - d0) / (d1 - d0);
+        p0.add(p1.sub(p0).mul(w as f32))
+    }
+}
+
+fn calculate_path(points: &[ControlPoint], path: &mut Vec<Pos>, optimized_len: &mut f64) {
+    if points.is_empty() {
+        return;
+    }
+    let vertices: Vec<Pos> = points.iter().map(|point| point.pos).collect();
+    let mut start = 0;
+    for i in 0..points.len() {
+        if points[i].kind.is_none() && i < points.len() - 1 {
+            continue;
+        }
+        let segment = &vertices[start..=i];
+        if segment.len() == 1 {
+            path.push(segment[0]);
+        } else {
+            let kind = points[start].kind.unwrap_or(Spline::Linear);
+            let path_len = path.len();
+            calculate_subpath(path, segment, kind, optimized_len);
+            // Skip the first vertex if it repeats the previous segment's last one.
+            if path_len > 0 && path.len() > path_len && path[path_len - 1] == path[path_len] {
+                path.remove(path_len);
+            }
+        }
+        start = i;
+    }
+}
+
+fn calculate_length(path: &mut Vec<Pos>, expected_len: Option<f64>, optimized_len: f64) -> Vec<f64> {
+    let mut lengths = Vec::with_capacity(path.len());
+    let mut calculated = optimized_len;
+    lengths.push(0.0);
+    for i in 1..path.len() {
+        calculated += f64::from(path[i].sub(path[i - 1]).length());
+        lengths.push(calculated);
+    }
+
+    let Some(expected) = expected_len.filter(|len| (calculated - len).abs() >= f64::EPSILON) else {
+        return lengths;
+    };
+    // In osu!stable, if the last two path points are equal, the path is not extended.
+    if path.len() >= 2 && path[path.len() - 2] == path[path.len() - 1] && expected > calculated {
+        lengths.push(calculated);
+        return lengths;
+    }
+    if lengths.len() == 1 {
+        return lengths;
+    }
+    lengths.pop(); // The last length is always incorrect.
+
+    let last_valid = match lengths.iter().rev().position(|len| *len < expected) {
+        Some(index) => lengths.len() - index,
+        None => 0,
+    };
+    if last_valid < lengths.len() {
+        lengths.truncate(last_valid);
+        path.truncate(last_valid + 1);
+        if lengths.is_empty() {
+            lengths.push(0.0);
+            return lengths;
+        }
+    }
+
+    let end = lengths.len();
+    let previous = end - 1;
+    let direction = path[end].sub(path[previous]).normalize();
+    path[end] = path[previous].add(direction.mul((expected - lengths[previous]) as f32));
+    lengths.push(expected);
+    lengths
+}
+
+fn calculate_subpath(path: &mut Vec<Pos>, points: &[Pos], kind: Spline, optimized_len: &mut f64) {
+    match kind {
+        Spline::Linear => path.extend_from_slice(points),
+        Spline::Perfect => {
+            if points.len() == 3 && approximate_circular_arc(path, points[0], points[1], points[2]) {
+                return;
+            }
+            approximate_bezier(path, points);
+        }
+        Spline::Catmull => {
+            let start = path.len();
+            approximate_catmull(path, points);
+            let sub_path = path.split_off(start);
+            let mut last_start: Option<Pos> = None;
+            let mut removed_since_start = 0.0;
+            for (i, current) in sub_path.iter().copied().enumerate() {
+                let Some(segment_start) = last_start else {
+                    path.push(current);
+                    last_start = Some(current);
+                    continue;
+                };
+                let from_start = f64::from(segment_start.distance(current));
+                removed_since_start += f64::from(sub_path[i - 1].distance(current));
+                // Either 6 px from the start, the last vertex at every knot, or the end of the path.
+                if from_start > 6.0 || (i + 1) % (CATMULL_DETAIL * 2) == 0 || i == sub_path.len() - 1 {
+                    path.push(current);
+                    *optimized_len += removed_since_start - from_start;
+                    last_start = None;
+                    removed_since_start = 0.0;
+                }
+            }
+        }
+        Spline::Bezier => approximate_bezier(path, points),
+    }
+}
+
+fn approximate_catmull(path: &mut Vec<Pos>, points: &[Pos]) {
+    if points.len() == 1 {
+        return;
+    }
+    let v1 = points[0];
+    let v2 = points[0];
+    let v3 = points.get(1).copied().unwrap_or(v2);
+    let v4 = points.get(2).copied().unwrap_or_else(|| v3.mul(2.0).sub(v2));
+    catmull_subpath(path, v1, v2, v3, v4);
+    for i in 2..points.len() {
+        let v1 = points[i - 2];
+        let v2 = points[i - 1];
+        let v3 = points.get(i).copied().unwrap_or_else(|| v2.mul(2.0).sub(v1));
+        let v4 = points.get(i + 1).copied().unwrap_or_else(|| v3.mul(2.0).sub(v2));
+        catmull_subpath(path, v1, v2, v3, v4);
+    }
+}
+
+fn catmull_subpath(path: &mut Vec<Pos>, v1: Pos, v2: Pos, v3: Pos, v4: Pos) {
+    let x1 = 2.0 * v2.x;
+    let x2 = -v1.x + v3.x;
+    let x3 = 2.0 * v1.x - 5.0 * v2.x + 4.0 * v3.x - v4.x;
+    let x4 = -v1.x + 3.0 * (v2.x - v3.x) + v4.x;
+    let y1 = 2.0 * v2.y;
+    let y2 = -v1.y + v3.y;
+    let y3 = 2.0 * v1.y - 5.0 * v2.y + 4.0 * v3.y - v4.y;
+    let y4 = -v1.y + 3.0 * (v2.y - v3.y) + v4.y;
+    let detail = CATMULL_DETAIL as f32;
+    for c in 0..CATMULL_DETAIL {
+        let c = c as f32;
+        for t1 in [c / detail, (c + 1.0) / detail] {
+            let t2 = t1 * t1;
+            let t3 = t2 * t1;
+            path.push(Pos::new(0.5 * (x1 + x2 * t1 + x3 * t2 + x4 * t3), 0.5 * (y1 + y2 * t1 + y3 * t2 + y4 * t3)));
+        }
+    }
+}
+
+fn approximate_circular_arc(path: &mut Vec<Pos>, a: Pos, b: Pos, c: Pos) -> bool {
+    // A degenerate triangle falls back to a Bézier curve.
+    if ((b.y - a.y) * (c.x - a.x) - (b.x - a.x) * (c.y - a.y)).abs() <= f32::EPSILON {
+        return false;
+    }
+    let d = 2.0 * (a.x * b.sub(c).y + b.x * c.sub(a).y + c.x * a.sub(b).y);
+    let (a_sq, b_sq, c_sq) = (a.length_squared(), b.length_squared(), c.length_squared());
+    let centre = Pos::new(
+        (a_sq * b.sub(c).y + b_sq * c.sub(a).y + c_sq * a.sub(b).y) / d,
+        (a_sq * c.sub(b).x + b_sq * a.sub(c).x + c_sq * b.sub(a).x) / d,
+    );
+    let d_a = a.sub(centre);
+    let d_c = c.sub(centre);
+    let radius = d_a.length();
+    let theta_start = f64::from(d_a.y).atan2(f64::from(d_a.x));
+    let mut theta_end = f64::from(d_c.y).atan2(f64::from(d_c.x));
+    while theta_end < theta_start {
+        theta_end += 2.0 * PI;
+    }
+    let mut direction = 1.0;
+    let mut theta_range = theta_end - theta_start;
+    let ortho = Pos::new(c.sub(a).y, -c.sub(a).x);
+    if ortho.dot(b.sub(a)) < 0.0 {
+        direction = -direction;
+        theta_range = 2.0 * PI - theta_range;
+    }
+
+    let sub_points = if 2.0 * radius <= CIRCULAR_ARC_TOLERANCE {
+        2
+    } else {
+        let divisor = 2.0 * (1.0 - (CIRCULAR_ARC_TOLERANCE / radius)).acos();
+        if divisor.abs() <= f32::EPSILON { 2 } else { ((theta_range / f64::from(divisor)).ceil() as usize).max(2) }
+    };
+    if sub_points >= 1000 {
+        return false;
+    }
+    let divisor = (sub_points - 1) as f64;
+    let directed_range = direction * theta_range;
+    for i in 0..sub_points {
+        let theta = theta_start + (i as f64 / divisor) * directed_range;
+        let origin = Pos::new(theta.cos() as f32, theta.sin() as f32);
+        path.push(centre.add(origin.mul(radius)));
+    }
+    true
+}
+
+fn approximate_bezier(path: &mut Vec<Pos>, points: &[Pos]) {
+    let count = points.len();
+    let mut left = vec![Pos::default(); count];
+    let mut right = vec![Pos::default(); count];
+    let mut midpoints = vec![Pos::default(); count];
+    let mut left_child = vec![Pos::default(); count];
+    let mut to_flatten: Vec<Vec<Pos>> = vec![points.to_vec()];
+    let mut free: Vec<Vec<Pos>> = Vec::new();
+
+    while let Some(mut parent) = to_flatten.pop() {
+        if bezier_is_flat_enough(&parent) {
+            bezier_approximate(&parent, path, &mut left, &mut right, &mut midpoints);
+            free.push(parent);
+            continue;
+        }
+        let mut right_child = free.pop().unwrap_or_else(|| vec![Pos::default(); count]);
+        bezier_subdivide(&parent, &mut left_child, &mut right_child, &mut midpoints);
+        parent.copy_from_slice(&left_child[..count]);
+        to_flatten.push(right_child);
+        to_flatten.push(parent);
+    }
+    path.push(points[count - 1]);
+}
+
+fn bezier_is_flat_enough(points: &[Pos]) -> bool {
+    let limit = BEZIER_TOLERANCE * BEZIER_TOLERANCE * 4.0;
+    for i in 1..points.len().saturating_sub(1) {
+        if points[i - 1].sub(points[i].mul(2.0)).add(points[i + 1]).length_squared() > limit {
+            return false;
+        }
+    }
+    true
+}
+
+fn bezier_subdivide(points: &[Pos], left: &mut [Pos], right: &mut [Pos], midpoints: &mut [Pos]) {
+    let count = points.len();
+    midpoints[..count].copy_from_slice(points);
+    for i in (1..count).rev() {
+        left[count - i - 1] = midpoints[0];
+        right[i] = midpoints[i];
+        for j in 0..i {
+            midpoints[j] = midpoints[j].add(midpoints[j + 1]).div(2.0);
+        }
+    }
+    left[count - 1] = midpoints[0];
+    right[0] = midpoints[0];
+}
+
+fn bezier_approximate(points: &[Pos], path: &mut Vec<Pos>, left: &mut [Pos], right: &mut [Pos], midpoints: &mut [Pos]) {
+    let count = points.len();
+    bezier_subdivide(points, left, right, midpoints);
+    path.push(points[0]);
+    // The chain of left[..count] and right[1..count], read in overlapping triples.
+    let chain: Vec<Pos> = left[..count].iter().chain(right[1..count].iter()).copied().collect();
+    let mut i = 1;
+    while i + 2 < chain.len() {
+        path.push(chain[i].add(chain[i + 1].mul(2.0)).add(chain[i + 2]).mul(0.25));
+        i += 2;
+    }
+}

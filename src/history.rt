@@ -1,0 +1,144 @@
+//! Per-player calibration history: the latest qualifying median per song.
+
+use crate::storage::{self, Loaded};
+
+const FILE: &str = "calibration.txt";
+const HEADER: &str = "osu-timing calibration 1";
+const MAX_SONGS: usize = 12;
+const MAX_PROFILES: usize = 16;
+
+struct Song {
+    id: String,
+    played_at_ticks: u64,
+    median: f64,
+}
+
+struct Profile {
+    player: String,
+    started_at_ticks: u64,
+    songs: Vec<Song>,
+}
+
+#[derive(Default)]
+pub struct History {
+    profiles: Vec<Profile>,
+}
+
+pub fn key(player: &str) -> String {
+    player.trim().to_lowercase()
+}
+
+impl History {
+    /// Loads the saved history. An unreadable file is kept aside and reported.
+    pub fn load() -> (History, Option<String>) {
+        match storage::load(FILE) {
+            Loaded::Missing => (History::default(), None),
+            Loaded::Failed(message) => (History::default(), Some(message)),
+            Loaded::Text(text) => match History::parse(&text) {
+                Some(history) => (history, None),
+                None => (History::default(), Some(storage::set_aside(FILE))),
+            },
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<History> {
+        let mut lines = text.lines();
+        if lines.next()? != HEADER {
+            return None;
+        }
+        let mut profiles: Vec<Profile> = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = line.splitn(4, '\t').collect();
+            match fields.as_slice() {
+                ["profile", player, started] => profiles.push(Profile {
+                    player: player.to_string(),
+                    started_at_ticks: started.parse().ok()?,
+                    songs: Vec::new(),
+                }),
+                ["song", ticks, median, id] => {
+                    let median: f64 = median.parse().ok()?;
+                    if !median.is_finite() {
+                        return None;
+                    }
+                    profiles.last_mut()?.songs.push(Song { id: id.to_string(), played_at_ticks: ticks.parse().ok()?, median });
+                }
+                _ => return None,
+            }
+        }
+        Some(History { profiles })
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut text = String::from(HEADER);
+        text.push('\n');
+        for profile in &self.profiles {
+            text.push_str(&format!("profile\t{}\t{}\n", profile.player, profile.started_at_ticks));
+            for song in &profile.songs {
+                text.push_str(&format!("song\t{}\t{}\t{}\n", song.played_at_ticks, song.median, song.id));
+            }
+        }
+        text
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        storage::save(FILE, &self.to_text())
+    }
+
+    /// The player whose calibration changed most recently.
+    pub fn latest(&self) -> Option<String> {
+        self.profiles.last().map(|profile| profile.player.clone())
+    }
+
+    pub fn medians(&self, player: &str) -> Vec<f64> {
+        let player = key(player);
+        self.profiles.iter().find(|profile| profile.player == player)
+            .map(|profile| profile.songs.iter().map(|song| song.median).collect())
+            .unwrap_or_default()
+    }
+
+    /// Records a song's median. Returns false for plays older than the stored
+    /// play of that song or than the start of the current calibration.
+    pub fn record(&mut self, player: &str, id: &str, played_at_ticks: u64, median: f64) -> bool {
+        let player = key(player);
+        let id: String = id.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect();
+        let existing = self.profiles.iter().position(|profile| profile.player == player);
+        if let Some(index) = existing {
+            let profile = &self.profiles[index];
+            if played_at_ticks < profile.started_at_ticks
+                || profile.songs.iter().any(|song| song.id == id && song.played_at_ticks >= played_at_ticks)
+            {
+                return false;
+            }
+        }
+        let mut profile = match existing {
+            Some(index) => self.profiles.remove(index),
+            None => Profile { player, started_at_ticks: 0, songs: Vec::new() },
+        };
+        profile.songs.retain(|song| song.id != id);
+        profile.songs.push(Song { id, played_at_ticks, median });
+        profile.songs.sort_by_key(|song| song.played_at_ticks);
+        if profile.songs.len() > MAX_SONGS {
+            profile.songs.remove(0);
+        }
+        self.profiles.push(profile);
+        if self.profiles.len() > MAX_PROFILES {
+            self.profiles.remove(0);
+        }
+        true
+    }
+
+    /// Starts a new calibration: plays before `started_at_ticks` no longer count.
+    pub fn reset(&mut self, player: &str, started_at_ticks: u64) {
+        let player = key(player);
+        match self.profiles.iter_mut().find(|profile| profile.player == player) {
+            Some(profile) => {
+                profile.songs.clear();
+                profile.started_at_ticks = started_at_ticks;
+            }
+            None => self.profiles.push(Profile { player, started_at_ticks, songs: Vec::new() }),
+        }
+    }
+}

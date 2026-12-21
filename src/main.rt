@@ -1,0 +1,117 @@
+#![dialect(Rust)]
+
+mod auto_apply;
+mod beatmap;
+mod calibration;
+#[allow(dead_code)]
+mod curve;
+mod history;
+mod json;
+mod library;
+#[allow(dead_code)] // Live memory reading needs Windows; the desktop app uses it.
+mod live;
+mod lzma;
+mod md5;
+mod osudb;
+mod pp;
+#[allow(dead_code)]
+mod ppdiff;
+#[allow(dead_code)]
+mod ppmap;
+#[allow(dead_code)]
+mod ppperf;
+mod replay;
+mod service;
+mod settings;
+mod storage;
+mod timing;
+mod watch;
+
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+const USAGE: &str = "usage:
+  osu-timing analyze REPLAY.osr [MAP.osu] [--library OSU_FOLDER] [--json]
+  osu-timing watch OSU_FOLDER [--player NAME]
+  osu-timing pp MAP.osu [--mods FLAGS]";
+
+fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().ok_or(USAGE)?;
+    let mut paths = Vec::new();
+    let mut library = None;
+    let mut player = String::new();
+    let mut as_json = false;
+    let mut mods = 0_u32;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => as_json = true,
+            "--library" => library = Some(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--player" => player = args.next().ok_or(USAGE)?,
+            "--mods" => mods = args.next().and_then(|value| value.parse().ok()).ok_or(USAGE)?,
+            _ if arg.starts_with("--") => return Err(USAGE.into()),
+            _ => paths.push(PathBuf::from(arg)),
+        }
+    }
+    let never = AtomicBool::new(false);
+
+    match command.as_str() {
+        "analyze" => {
+            if paths.is_empty() || paths.len() > 2 {
+                return Err(USAGE.into());
+            }
+            let mut settings = settings::Settings::default();
+            settings.folder = library;
+            let mut libraries: Vec<library::Library> =
+                service::library_roots(&settings, Some(&paths[0])).into_iter().map(library::Library::new).collect();
+            let result = service::analyze(&paths[0], paths.get(1).map(|path| path.as_path()), None, &mut libraries, &never);
+            match (result, as_json) {
+                (Ok(analysis), true) => println!("{}", service::analysis_json(&analysis)),
+                (Ok(analysis), false) => {
+                    print!("{}", service::report(&analysis));
+                    println!("\nUse the desktop app to combine at least {} songs into a universal offset.", calibration::MIN_SONGS);
+                }
+                (Err(error), true) => {
+                    println!("{}", service::error_json(&error));
+                    return Err(String::new());
+                }
+                (Err(error), false) => return Err(error),
+            }
+        }
+        "pp" => {
+            let [map] = paths.as_slice() else { return Err(USAGE.into()) };
+            let text = String::from_utf8(library::read_limited(map, 8 * 1024 * 1024)?).map_err(|_| "The beatmap has invalid text.")?;
+            print!("{}", pp::summary(&text, mods)?);
+        }
+        "watch" => {
+            let root = match (paths.as_slice(), library) {
+                ([root], None) => root.clone(),
+                ([], Some(root)) => root,
+                _ => return Err(USAGE.into()),
+            };
+            watch::run(&[root], &player, &never, |event| {
+                match event {
+                    watch::Event::Status(folders) if folders.is_empty() => println!("waiting for the replay folder"),
+                    watch::Event::Status(folders) => println!("watching {}", folders[0].display()),
+                    watch::Event::Replay { path, ticks } => println!("replay {} {}", ticks, path.display()),
+                }
+                let _ = io::stdout().flush();
+            });
+        }
+        _ => return Err(USAGE.into()),
+    }
+    Ok(())
+}
+
+fn main() -> u8 {
+    match run() {
+        Ok(()) => 0,
+        Err(error) => {
+            if !error.is_empty() {
+                eprintln!("{}", error);
+            }
+            1
+        }
+    }
+}

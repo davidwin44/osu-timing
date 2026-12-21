@@ -61,11 +61,13 @@ pub struct Tracker {
     prepared: Option<Prepared>,
     full: Option<Attributes>,
     ss: f64,
-    graph: Vec<(i32, f64)>,
+    /// Time, pp, and the most pp still possible at that time.
+    graph: Vec<(i32, f64, f64)>,
     drops: Vec<Drop>,
     last: Option<Sample>,
     current: Option<ppperf::Performance>,
     fc: f64,
+    max: f64,
     computed_at: Option<Instant>,
     missing: bool,
 }
@@ -83,6 +85,7 @@ impl Default for Tracker {
             last: None,
             current: None,
             fc: 0.0,
+            max: 0.0,
             computed_at: None,
             missing: false,
         }
@@ -116,6 +119,7 @@ impl Tracker {
         self.last = None;
         self.current = None;
         self.fc = 0.0;
+        self.max = 0.0;
         self.computed_at = None;
         let reuse = self.prepared.as_ref().is_some_and(|prepared| prepared.mods.difficulty_bits() == mods.difficulty_bits());
         if !reuse {
@@ -161,13 +165,23 @@ impl Tracker {
         let fc = ppperf::calculate(full, mods, fc_hits, full.max_combo).pp;
         self.fc = fc;
 
+        // The most pp still possible: every remaining object a 300, and the
+        // current combo carried through the rest of the map. At the end of the
+        // map nothing remains, so it equals the play's pp.
+        let remaining = objects.saturating_sub(passed as u32);
+        let remaining_combo = full.max_combo.saturating_sub(attrs.max_combo);
+        let best_combo = max_combo.max(combo + remaining_combo);
+        let best_hits = Hits { n300: hits.n300 + remaining, ..hits };
+        let max = if remaining == 0 { performance.pp } else { ppperf::calculate(full, mods, best_hits, best_combo).pp };
+        self.max = max;
+
         let sample = Sample { time, hits, combo, max_combo, pp: performance.pp };
         if let Some(previous) = self.last {
             if sample.pp < previous.pp - 0.005 {
                 self.record_drop(previous, sample, attrs.max_combo);
             }
         }
-        self.graph.push((time, performance.pp));
+        self.graph.push((time, performance.pp, max));
         self.last = Some(sample);
         self.current = Some(performance);
         self.computed_at = Some(Instant::now());
@@ -213,6 +227,7 @@ impl Tracker {
             object = object
                 .number("pp", performance.pp)
                 .number("fc", self.fc)
+                .number("max", self.max)
                 .raw("parts", &Object::new().number("aim", performance.aim).number("speed", performance.speed)
                     .number("accuracy", performance.accuracy).number("flashlight", performance.flashlight)
                     .number("effectiveMisses", performance.effective_miss_count).finish());
@@ -232,11 +247,11 @@ impl Tracker {
 }
 
 /// Up to `GRAPH_POINTS` evenly spaced points, plus every point a drop starts or ends at.
-fn graph_json(graph: &[(i32, f64)], drops: &[Drop]) -> String {
+fn graph_json(graph: &[(i32, f64, f64)], drops: &[Drop]) -> String {
     let step = (graph.len() / GRAPH_POINTS).max(1);
     let mut text = String::from("[");
     let mut first = true;
-    for (index, (time, pp)) in graph.iter().enumerate() {
+    for (index, (time, pp, max)) in graph.iter().enumerate() {
         let keep = index % step == 0 || index + 1 == graph.len() || drops.iter().any(|drop| drop.time == *time);
         if !keep {
             continue;
@@ -245,7 +260,7 @@ fn graph_json(graph: &[(i32, f64)], drops: &[Drop]) -> String {
             text.push(',');
         }
         first = false;
-        text.push_str(&format!("[{},{:.2}]", time, pp));
+        text.push_str(&format!("[{},{:.2},{:.2}]", time, pp, max));
     }
     text.push(']');
     text

@@ -298,3 +298,34 @@ fn pp_tracker_explains_drops() {
     assert!(!missing.wants("def"));
     assert!(missing.json().contains("\"found\":false"));
 }
+
+#[test]
+fn max_possible_pp_falls_with_mistakes_and_meets_pp_at_the_end() {
+    use crate::pp::Tracker;
+    use crate::ppperf::Hits;
+
+    let map = std::str::from_utf8(REAL_MAP).unwrap();
+    let mut tracker = Tracker::default();
+    tracker.provide("abc", Some(map));
+    tracker.start(0);
+    let number = |json: &str, key: &str| -> f64 {
+        let start = json.find(&format!("\"{key}\":")).unwrap() + key.len() + 3;
+        json[start..].split(|c| c == ',' || c == '}').next().unwrap().parse().unwrap()
+    };
+
+    tracker.update(1000, Hits { n300: 10, ..Hits::default() }, 20, 20);
+    let clean = tracker.json();
+    let ss = number(&clean, "ss");
+    assert!((number(&clean, "max") - ss).abs() < 1e-9, "no mistakes yet, so SS is still possible: {clean}");
+
+    tracker.update(2000, Hits { n300: 15, n100: 1, n50: 0, misses: 1 }, 0, 30);
+    let hurt = tracker.json();
+    assert!(number(&hurt, "max") < ss - 1.0, "{hurt}");
+    assert!(number(&hurt, "max") > number(&hurt, "pp"));
+
+    // The real map has 113 objects; finishing them leaves nothing to gain.
+    tracker.update(9000, Hits { n300: 110, n100: 1, n50: 0, misses: 2 }, 50, 120);
+    let done = tracker.json();
+    assert!((number(&done, "max") - number(&done, "pp")).abs() < 1e-9, "{done}");
+    assert!(done.contains("\"graph\":[[1000,") && done.matches(',').count() > 10);
+}

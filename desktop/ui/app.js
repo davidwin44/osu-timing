@@ -423,7 +423,7 @@ function drawPpGraph(pp) {
 
   const start = points[0][0];
   const end = Math.max(points[points.length - 1][0], start + 10000);
-  const highest = Math.max(1, pp.fc || 0, ...points.map((point) => point[1]));
+  const highest = Math.max(1, ...points.map((point) => Math.max(point[1], point[2])));
   const step = niceStep(highest);
   const max = Math.ceil((highest * 1.04) / step) * step;
   const x = (time) => left + ((time - start) / (end - start)) * (width - left - right);
@@ -445,12 +445,9 @@ function drawPpGraph(pp) {
   const line = points.map(([time, value], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(value).toFixed(1)}`).join("");
   const last = points[points.length - 1];
   graph.append(svgElement("path", { class: "area", d: `${line}L${x(last[0]).toFixed(1)},${y(0)}L${x(start).toFixed(1)},${y(0)}Z` }));
-  if (pp.fc) {
-    graph.append(svgElement("line", { class: "fc", x1: left, x2: width - right, y1: y(pp.fc), y2: y(pp.fc) }));
-    const label = svgElement("text", { class: "fc-label", x: width - right - 4, y: y(pp.fc) - 4, "text-anchor": "end" });
-    label.textContent = "if FC";
-    graph.append(label);
-  }
+  // The most pp still possible falls with every mistake and meets the pp line at the end.
+  const maxLine = points.map(([time, , max], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(max).toFixed(1)}`).join("");
+  graph.append(svgElement("path", { class: "max", d: maxLine }));
   graph.append(svgElement("path", { class: "line", d: line }));
   for (const drop of pp.drops) {
     graph.append(svgElement("circle", { class: "drop", cx: x(drop.time), cy: y(drop.after), r: 3.5 }));
@@ -475,12 +472,17 @@ function drawPpHover() {
   for (const point of points) {
     if (Math.abs(point[0] - time) < Math.abs(nearest[0] - time)) nearest = point;
   }
-  const [pointTime, value] = nearest;
+  const [pointTime, value, max] = nearest;
   const cx = scale.x(pointTime);
   graph.append(svgElement("line", { class: "cursor", x1: cx, x2: cx, y1: scale.top, y2: scale.height - scale.bottom }));
+  graph.append(svgElement("circle", { class: "max-dot", cx, cy: scale.y(max), r: 3.5 }));
   graph.append(svgElement("circle", { class: "cursor-dot", cx, cy: scale.y(value), r: 4.5 }));
 
-  tip.replaceChildren(element("span", "", `${clock(pointTime)}  `), element("strong", "", `${value.toFixed(1)}pp`));
+  tip.replaceChildren(
+    element("span", "", `${clock(pointTime)}  `),
+    element("strong", "", `${value.toFixed(1)}pp`),
+    element("span", "max", `  max ${max.toFixed(1)}pp`),
+  );
   const drop = pp.drops.find((entry) => Math.abs(entry.time - pointTime) <= 250);
   if (drop) tip.append(element("span", "why", `  ${drop.reason} −${(drop.before - drop.after).toFixed(1)}pp`));
   tip.hidden = false;
@@ -522,6 +524,7 @@ function renderPp(live) {
 
   $("pp-now").textContent = pp.pp === undefined ? "0.0" : pp.pp.toFixed(1);
   $("pp-fc").textContent = pp.fc === undefined ? "–" : `${pp.fc.toFixed(1)}pp`;
+  $("pp-max").textContent = pp.max === undefined ? `${pp.ss.toFixed(1)}pp` : `${pp.max.toFixed(1)}pp`;
   $("pp-ss").textContent = `${pp.ss.toFixed(1)}pp · ${pp.stars.toFixed(2)}★`;
 
   drawPpGraph(pp);

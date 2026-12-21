@@ -10,6 +10,8 @@ mod auto_apply;
 mod beatmap;
 #[path = "../../src/calibration.rt"]
 mod calibration;
+#[path = "../../src/curve.rt"]
+mod curve;
 #[path = "../../src/history.rt"]
 mod history;
 #[path = "../../src/json.rt"]
@@ -24,6 +26,14 @@ mod lzma;
 mod md5;
 #[path = "../../src/osudb.rt"]
 mod osudb;
+#[path = "../../src/pp.rt"]
+mod pp;
+#[path = "../../src/ppdiff.rt"]
+mod ppdiff;
+#[path = "../../src/ppmap.rt"]
+mod ppmap;
+#[path = "../../src/ppperf.rt"]
+mod ppperf;
 #[path = "../../src/replay.rt"]
 mod replay;
 #[allow(dead_code)] // The text report belongs to the Rattle command line.
@@ -197,9 +207,11 @@ fn start_auto_apply(app: AppHandle, shared: Arc<Shared>) {
 #[cfg(windows)]
 fn start_live(app: AppHandle, shared: Arc<Shared>) {
     use std::time::Duration;
+    let live = Arc::clone(&shared.live);
+    let events = app.clone();
     let publish = move |json: String| {
-        *shared.live.lock().unwrap_or_else(|p| p.into_inner()) = json.clone();
-        let _ = app.emit("live", json);
+        *live.lock().unwrap_or_else(|p| p.into_inner()) = json.clone();
+        let _ = events.emit("live", json);
     };
     std::thread::spawn(move || loop {
         let Some(mut process) = windows_memory::find_osu().and_then(windows_memory::Process::open) else {
@@ -207,9 +219,23 @@ fn start_live(app: AppHandle, shared: Arc<Shared>) {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         };
+        // The running game shows where osu!stable is installed.
+        if let Some(executable) = process.executable() {
+            if lock(&shared).set_detected(&executable) {
+                restart_watch(&app, &shared);
+                let _ = app.emit("settings-changed", ());
+            }
+        }
         let mut session = live::Session::default();
         while process.running() {
-            if let Some(json) = session.poll(&mut process) {
+            let mut changed = session.poll(&mut process);
+            // Live pp needs the map's .osu file, found through osu!.db.
+            if let Some(md5) = session.wanted_map() {
+                let text = lock(&shared).map_text(&md5);
+                session.provide_map(&md5, text.as_deref());
+                changed = session.poll(&mut process).or(changed);
+            }
+            if let Some(json) = changed {
                 publish(json);
             }
             std::thread::sleep(if session.ready() { Duration::from_millis(50) } else { Duration::from_secs(5) });

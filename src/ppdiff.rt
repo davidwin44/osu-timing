@@ -1,0 +1,1238 @@
+//! osu!standard difficulty: hit objects with slider ticks and stacking,
+//! difficulty objects, the aim, speed and flashlight skills, and star rating.
+//!
+//! Ported from rosu-pp 4.0 (MIT License, Copyright (c) 2021 Max; see licenses/rosu-pp.txt), which
+//! follows osu!lazer's current difficulty calculator. Comments marked `*`
+//! in the reference come from osu!lazer and are kept where they explain a rule.
+
+use crate::curve::{Curve, Pos};
+use crate::ppmap::{Kind, Map};
+
+pub const PLAYFIELD: Pos = Pos::new(512.0, 384.0);
+const OBJECT_RADIUS: f32 = 64.0;
+const PREEMPT_MIN: f64 = 450.0;
+const BASE_SCORING_DIST: f32 = 100.0;
+const NORMALIZED_RADIUS: f64 = 50.0;
+const NORMALIZED_DIAMETER: f64 = 100.0;
+const MIN_DELTA_TIME: f64 = 25.0;
+const MAX_SLIDER_RADIUS: f32 = 50.0 * 2.4;
+const ASSUMED_SLIDER_RADIUS: f32 = 50.0 * 1.8;
+const STACK_DISTANCE: f32 = 3.0;
+const STAR_RATING_MULTIPLIER: f64 = 0.0265;
+const DIFFICULTY_MULTIPLIER: f64 = 0.0675;
+pub const PERFORMANCE_BASE_MULTIPLIER: f64 = 1.14;
+const SECTION_LENGTH: f64 = 400.0;
+const DECAY_WEIGHT: f64 = 0.9;
+
+/// The mods that change difficulty, from osu!stable's mod flags.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub struct Mods {
+    pub bits: u32,
+}
+
+impl Mods {
+    pub fn nf(self) -> bool { self.bits & 1 != 0 }
+    pub fn ez(self) -> bool { self.bits & 2 != 0 }
+    pub fn td(self) -> bool { self.bits & 4 != 0 }
+    pub fn hd(self) -> bool { self.bits & 8 != 0 }
+    pub fn hr(self) -> bool { self.bits & 16 != 0 }
+    pub fn rx(self) -> bool { self.bits & 128 != 0 }
+    pub fn fl(self) -> bool { self.bits & 1024 != 0 }
+    pub fn so(self) -> bool { self.bits & 4096 != 0 }
+    pub fn ap(self) -> bool { self.bits & 8192 != 0 }
+    pub fn clock_rate(self) -> f64 {
+        if self.bits & (64 | 512) != 0 { 1.5 } else if self.bits & 256 != 0 { 0.75 } else { 1.0 }
+    }
+    /// Only the bits that affect difficulty, so cached maps can be reused.
+    pub fn difficulty_bits(self) -> u32 {
+        self.bits & (1 | 2 | 4 | 8 | 16 | 64 | 128 | 256 | 512 | 1024 | 4096 | 8192)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum NestedKind {
+    Repeat,
+    Tail,
+    Tick,
+}
+
+#[derive(Clone)]
+pub struct Nested {
+    pub pos: Pos,
+    pub start_time: f64,
+    pub kind: NestedKind,
+}
+
+pub struct Slider {
+    pub end_time: f64,
+    pub span_count: f64,
+    pub path: Curve,
+    pub nested: Vec<Nested>,
+}
+
+impl Slider {
+    pub fn repeat_count(&self) -> usize {
+        self.nested.iter().filter(|nested| nested.kind == NestedKind::Repeat).count()
+    }
+    fn tail(&self) -> Option<&Nested> {
+        self.nested.iter().rev().find(|nested| nested.kind == NestedKind::Tail)
+    }
+}
+
+pub enum ObjectKind {
+    Circle,
+    Slider(Slider),
+    Spinner { duration: f64 },
+}
+
+pub struct OsuObject {
+    pub pos: Pos,
+    pub start_time: f64,
+    pub stack_height: i32,
+    pub stack_offset: Pos,
+    pub kind: ObjectKind,
+}
+
+impl OsuObject {
+    pub fn is_circle(&self) -> bool { matches!(self.kind, ObjectKind::Circle) }
+    pub fn is_slider(&self) -> bool { matches!(self.kind, ObjectKind::Slider(_)) }
+    pub fn is_spinner(&self) -> bool { matches!(self.kind, ObjectKind::Spinner { .. }) }
+    pub fn stacked_pos(&self) -> Pos { Pos::new(self.pos.x + self.stack_offset.x, self.pos.y + self.stack_offset.y) }
+    pub fn end_time(&self) -> f64 {
+        match &self.kind {
+            ObjectKind::Circle => self.start_time,
+            ObjectKind::Slider(slider) => slider.end_time,
+            ObjectKind::Spinner { duration } => self.start_time + duration,
+        }
+    }
+    pub fn end_pos(&self) -> Pos {
+        match &self.kind {
+            ObjectKind::Slider(slider) => slider.tail().map_or(Pos::default(), |tail| tail.pos),
+            _ => self.pos,
+        }
+    }
+    pub fn stacked_end_pos(&self) -> Pos {
+        self.end_pos().add(self.stack_offset)
+    }
+}
+
+/// Map settings after mods.
+pub struct Setup {
+    pub clock_rate: f64,
+    pub radius: f64,
+    pub scale: f32,
+    pub factor: f32,
+    pub time_preempt: f64,
+    pub ar: f64,
+    pub great_window: f64,
+    pub ok_window: f64,
+    pub meh_window: f64,
+}
+
+fn difficulty_range(value: f64, min: f64, mid: f64, max: f64) -> f64 {
+    if value > 5.0 {
+        mid + (max - mid) * ((value - 5.0) / 5.0)
+    } else if value < 5.0 {
+        mid + (mid - min) * ((value - 5.0) / 5.0)
+    } else {
+        mid
+    }
+}
+
+fn inverse_difficulty_range(value: f64, diff0: f64, diff5: f64, diff10: f64) -> f64 {
+    if ((value - diff5).signum() - (diff10 - diff5).signum()).abs() <= f64::EPSILON {
+        (value - diff5) / (diff10 - diff5) * 5.0 + 5.0
+    } else {
+        (value - diff5) / (diff5 - diff0) * 5.0 + 5.0
+    }
+}
+
+impl Setup {
+    pub fn new(map: &Map, mods: Mods) -> Setup {
+        let (mut cs, mut ar, mut od) = (map.cs, map.ar, map.od);
+        if mods.ez() {
+            ar *= 0.5;
+            cs *= 0.5;
+            od *= 0.5;
+        } else if mods.hr() {
+            od = (od * 1.4).min(10.0);
+            cs = (cs * 1.3).min(10.0);
+            ar = (ar * 1.4).min(10.0);
+        }
+        let clock_rate = mods.clock_rate();
+        // osu! computes this with f32 constants widened to f64.
+        let scale = (f64::from(1.0_f32) - f64::from(0.7_f32) * ((f64::from(cs) - 5.0) / 5.0)) as f32 / 2.0 * 1.00041_f32;
+        let radius = f64::from(OBJECT_RADIUS * scale);
+        let factor = NORMALIZED_RADIUS as f32 / radius as f32;
+        let preempt_raw = difficulty_range(f64::from(ar), 1800.0, 1200.0, 450.0);
+        let time_preempt = f64::from(((preempt_raw / clock_rate) * clock_rate) as f32);
+        let window = |min, mid, max| (difficulty_range(f64::from(od), min, mid, max).floor() - 0.5) / clock_rate;
+        Setup {
+            clock_rate,
+            radius,
+            scale,
+            factor,
+            time_preempt,
+            ar: inverse_difficulty_range(preempt_raw / clock_rate, 1800.0, 1200.0, 450.0),
+            great_window: window(80.0, 50.0, 20.0),
+            ok_window: window(140.0, 100.0, 60.0),
+            meh_window: window(200.0, 150.0, 100.0),
+        }
+    }
+
+    fn stack_offset(&self, height: i32) -> Pos {
+        let offset = height as f32 * self.scale * -6.4;
+        Pos::new(offset, offset)
+    }
+}
+
+fn precision_adjusted_beat_len(slider_velocity: f64, beat_len: f64) -> f64 {
+    let as_beat_len = -100.0 / slider_velocity;
+    let multiplier = if as_beat_len < 0.0 { f64::from(((-as_beat_len) as f32).clamp(10.0, 10_000.0)) / 100.0 } else { 1.0 };
+    beat_len * multiplier
+}
+
+fn build_slider(map: &Map, start_time: f64, points: &[crate::curve::ControlPoint], expected: Option<f64>, repeats: usize, hard_rock: bool) -> Slider {
+    let beat_len = map.timing_beat_len(start_time);
+    let (velocity_multiplier, generate_ticks) = map.difficulty_point_at(start_time).map_or((1.0, true), |point| (point.slider_velocity, point.generate_ticks));
+    let path = if hard_rock {
+        let flipped: Vec<_> = points.iter().map(|point| crate::curve::ControlPoint { pos: Pos::new(point.pos.x, -point.pos.y), kind: point.kind }).collect();
+        Curve::new(&flipped, expected)
+    } else {
+        Curve::new(points, expected)
+    };
+    let span_count_int = repeats as i32 + 1;
+    let span_count = f64::from(span_count_int);
+    let velocity = f64::from(BASE_SCORING_DIST) * map.slider_multiplier / precision_adjusted_beat_len(velocity_multiplier, beat_len);
+    let scoring_dist = velocity * beat_len;
+    let end_time = start_time + span_count * path.dist() / velocity;
+    let span_duration = (end_time - start_time) / span_count;
+    let tick_dist_multiplier = if map.version < 8 { 1.0 / velocity_multiplier } else { 1.0 };
+    let tick_dist = if generate_ticks { scoring_dist / map.slider_tick_rate * tick_dist_multiplier } else { f64::INFINITY };
+
+    let mut nested = Vec::new();
+    let len = path.dist().min(100_000.0);
+    let tick_dist = tick_dist.clamp(0.0, len);
+    let min_dist_from_end = velocity * 10.0;
+    for span in 0..span_count_int {
+        let reversed = span % 2 == 1;
+        let span_start = start_time + f64::from(span) * span_duration;
+        let mut d = tick_dist;
+        if d > 0.0 {
+            while d <= len {
+                if d >= len - min_dist_from_end {
+                    break;
+                }
+                let progress = d / len;
+                let time_progress = if reversed { 1.0 - progress } else { progress };
+                nested.push(Nested { pos: path.position_at(progress), start_time: span_start + time_progress * span_duration, kind: NestedKind::Tick });
+                d += tick_dist;
+            }
+        }
+        if span < span_count_int - 1 {
+            let progress = f64::from((span + 1) % 2);
+            nested.push(Nested { pos: path.position_at(progress), start_time: start_time + f64::from(span + 1) * span_duration, kind: NestedKind::Repeat });
+        }
+    }
+    let end_progress = if span_count_int % 2 == 1 { 1.0 } else { 0.0 };
+    nested.push(Nested { pos: path.position_at(end_progress), start_time: start_time + span_count * span_duration, kind: NestedKind::Tail });
+    nested.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+    Slider { end_time, span_count, path, nested }
+}
+
+/// Builds osu! objects with slider ticks, applies Hard Rock and stacking.
+pub fn convert(map: &Map, setup: &Setup, mods: Mods) -> Vec<OsuObject> {
+    let hard_rock = mods.hr();
+    let mut objects: Vec<OsuObject> = map.objects.iter().map(|object| {
+        let kind = match &object.kind {
+            Kind::Circle => ObjectKind::Circle,
+            Kind::Slider { points, expected_dist, repeats } => {
+                ObjectKind::Slider(build_slider(map, object.start_time, points, *expected_dist, *repeats, hard_rock))
+            }
+            Kind::Spinner { duration } => ObjectKind::Spinner { duration: *duration },
+        };
+        OsuObject { pos: object.pos, start_time: object.start_time, stack_height: 0, stack_offset: Pos::default(), kind }
+    }).collect();
+
+    for object in objects.iter_mut() {
+        if hard_rock {
+            object.pos.y = PLAYFIELD.y - object.pos.y;
+        }
+        let pos = object.pos;
+        if let ObjectKind::Slider(slider) = &mut object.kind {
+            for nested in slider.nested.iter_mut() {
+                nested.pos = pos.add(nested.pos);
+            }
+        }
+    }
+
+    let threshold = setup.time_preempt * f64::from(map.stack_leniency);
+    if map.version >= 6 {
+        stacking(&mut objects, threshold);
+    } else {
+        old_stacking(&mut objects, threshold);
+    }
+    for object in objects.iter_mut() {
+        object.stack_offset = setup.stack_offset(object.stack_height);
+    }
+    objects
+}
+
+fn stacking(objects: &mut [OsuObject], threshold: f64) {
+    let Some(last) = objects.len().checked_sub(1) else { return };
+    let mut extended_start = 0;
+    for i in (1..=last).rev() {
+        let mut n = i;
+        let mut current = i;
+        if objects[current].stack_height != 0 || objects[current].is_spinner() {
+            continue;
+        }
+        if objects[current].is_circle() {
+            while n > 0 {
+                n -= 1;
+                if objects[n].is_spinner() {
+                    continue;
+                }
+                if objects[current].start_time - objects[n].end_time() > threshold {
+                    break;
+                }
+                if n < extended_start {
+                    objects[n].stack_height = 0;
+                    extended_start = n;
+                }
+                // * Hit circles under the last slider of a stack move down and right.
+                if objects[n].is_slider() && objects[n].end_pos().distance(objects[current].pos) < STACK_DISTANCE {
+                    let offset = objects[current].stack_height - objects[n].stack_height + 1;
+                    for j in n + 1..=i {
+                        if objects[n].end_pos().distance(objects[j].pos) < STACK_DISTANCE {
+                            objects[j].stack_height -= offset;
+                        }
+                    }
+                    break;
+                }
+                if objects[n].pos.distance(objects[current].pos) < STACK_DISTANCE {
+                    objects[n].stack_height = objects[current].stack_height + 1;
+                    current = n;
+                }
+            }
+        } else if objects[current].is_slider() {
+            while n > 0 {
+                n -= 1;
+                if objects[n].is_spinner() {
+                    continue;
+                }
+                if objects[current].start_time - objects[n].start_time > threshold {
+                    break;
+                }
+                if objects[n].end_pos().distance(objects[current].pos) < STACK_DISTANCE {
+                    objects[n].stack_height = objects[current].stack_height + 1;
+                    current = n;
+                }
+            }
+        }
+    }
+}
+
+fn old_stacking(objects: &mut [OsuObject], threshold: f64) {
+    for i in 0..objects.len() {
+        if objects[i].stack_height != 0 && !objects[i].is_slider() {
+            continue;
+        }
+        let mut start_time = objects[i].end_time();
+        let pos2 = match &objects[i].kind {
+            ObjectKind::Slider(slider) => {
+                let nested = if slider.repeat_count() % 2 == 0 {
+                    slider.tail()
+                } else {
+                    slider.nested.iter().find(|nested| nested.kind == NestedKind::Repeat)
+                };
+                nested.map_or(objects[i].pos, |nested| nested.pos)
+            }
+            _ => objects[i].pos,
+        };
+        let mut slider_stack = 0;
+        for j in i + 1..objects.len() {
+            if objects[j].start_time - threshold > start_time {
+                break;
+            }
+            if objects[j].pos.distance(objects[i].pos) < STACK_DISTANCE {
+                objects[i].stack_height += 1;
+                start_time = objects[j].start_time;
+            } else if objects[j].pos.distance(pos2) < STACK_DISTANCE {
+                slider_stack += 1;
+                objects[j].stack_height -= slider_stack;
+                start_time = objects[j].start_time;
+            }
+        }
+    }
+}
+
+/// A hit object seen relative to the one before it.
+pub struct DiffObject {
+    pub idx: usize,
+    /// Index of the hit object in the converted object list.
+    pub base: usize,
+    pub start_time: f64,
+    pub delta_time: f64,
+    pub adjusted_delta_time: f64,
+    pub lazy_jump_dist: f64,
+    pub min_jump_dist: f64,
+    pub min_jump_time: f64,
+    pub travel_dist: f64,
+    pub travel_time: f64,
+    pub lazy_end_pos: Option<Pos>,
+    pub lazy_travel_dist: f64,
+    pub lazy_travel_time: f64,
+    pub angle: Option<f64>,
+    pub small_circle_bonus: f64,
+}
+
+pub fn difficulty_objects(objects: &[OsuObject], setup: &Setup) -> Vec<DiffObject> {
+    let mut result: Vec<DiffObject> = Vec::with_capacity(objects.len().saturating_sub(1));
+    for base in 1..objects.len() {
+        let idx = base - 1;
+        let object = &objects[base];
+        let last = &objects[base - 1];
+        let clock_rate = setup.clock_rate;
+        let delta_time = (object.start_time - last.start_time) / clock_rate;
+        let mut diff = DiffObject {
+            idx,
+            base,
+            start_time: object.start_time / clock_rate,
+            delta_time,
+            adjusted_delta_time: delta_time.max(MIN_DELTA_TIME),
+            lazy_jump_dist: 0.0,
+            min_jump_dist: 0.0,
+            min_jump_time: 0.0,
+            travel_dist: 0.0,
+            travel_time: 0.0,
+            lazy_end_pos: None,
+            lazy_travel_dist: 0.0,
+            lazy_travel_time: 0.0,
+            angle: None,
+            small_circle_bonus: (1.0 + (30.0 - setup.radius) / 40.0).max(1.0),
+        };
+        compute_slider_cursor_pos(&mut diff, object, setup.radius);
+        let last_diff = if idx > 0 { result.get(idx - 1) } else { None };
+        let last_last_diff = if idx > 1 { result.get(idx - 2) } else { None };
+        set_distances(&mut diff, object, last, last_diff, last_last_diff, objects, setup);
+        result.push(diff);
+    }
+    result
+}
+
+fn end_cursor_pos(diff: &DiffObject, objects: &[OsuObject]) -> Pos {
+    diff.lazy_end_pos.unwrap_or_else(|| objects[diff.base].stacked_pos())
+}
+
+fn set_distances(
+    diff: &mut DiffObject,
+    object: &OsuObject,
+    last: &OsuObject,
+    last_diff: Option<&DiffObject>,
+    last_last_diff: Option<&DiffObject>,
+    objects: &[OsuObject],
+    setup: &Setup,
+) {
+    let clock_rate = setup.clock_rate;
+    if let ObjectKind::Slider(slider) = &object.kind {
+        diff.travel_dist = diff.lazy_travel_dist * (1.0 + slider.repeat_count() as f64 / 2.5).powf(1.0 / 2.5);
+        diff.travel_time = (diff.lazy_travel_time / clock_rate).max(MIN_DELTA_TIME);
+    }
+    if object.is_spinner() || last.is_spinner() {
+        return;
+    }
+    let factor = setup.factor;
+    let last_cursor = match last_diff {
+        Some(last_diff) => end_cursor_pos(last_diff, objects),
+        None => last.stacked_pos(),
+    };
+    diff.lazy_jump_dist = f64::from(object.stacked_pos().mul(factor).sub(last_cursor.mul(factor)).length());
+    diff.min_jump_time = diff.adjusted_delta_time;
+    diff.min_jump_dist = diff.lazy_jump_dist;
+
+    let Some(last_diff) = last_diff else { return };
+    if let ObjectKind::Slider(last_slider) = &last.kind {
+        let last_travel_time = (last_diff.lazy_travel_time / clock_rate).max(MIN_DELTA_TIME);
+        diff.min_jump_time = (diff.adjusted_delta_time - last_travel_time).max(MIN_DELTA_TIME);
+        let tail = last_slider.tail().map_or(last.pos, |tail| tail.pos);
+        let stacked_tail = tail.add(last.stack_offset);
+        let tail_jump = stacked_tail.sub(object.stacked_pos()).length() * factor;
+        let diff_radius = f64::from(MAX_SLIDER_RADIUS - ASSUMED_SLIDER_RADIUS);
+        let min = f64::from(tail_jump - MAX_SLIDER_RADIUS);
+        diff.min_jump_dist = (diff.lazy_jump_dist - diff_radius).min(min).max(0.0);
+    }
+
+    let Some(last_last_diff) = last_last_diff else { return };
+    if !objects[last_last_diff.base].is_spinner() {
+        let last_last_cursor = end_cursor_pos(last_last_diff, objects);
+        let v1 = last_last_cursor.sub(last.stacked_pos());
+        let v2 = object.stacked_pos().sub(last_cursor);
+        let dot = v1.dot(v2);
+        let det = v1.x * v2.y - v1.y * v2.x;
+        diff.angle = Some(f64::from(det).atan2(f64::from(dot)).abs());
+    }
+}
+
+fn compute_slider_cursor_pos(diff: &mut DiffObject, object: &OsuObject, radius: f64) {
+    const TAIL_LENIENCY: f64 = -36.0;
+    let ObjectKind::Slider(slider) = &object.kind else { return };
+    let pos = object.pos;
+    let stack_offset = object.stack_offset;
+    let start_time = object.start_time;
+    let duration = slider.end_time - start_time;
+    let mut nested = slider.nested.clone();
+    let mut tracking_end = (start_time + duration + TAIL_LENIENCY).max(start_time + duration / 2.0);
+    if let Some(index) = nested.iter().rposition(|n| n.kind == NestedKind::Tick) {
+        if nested[index].start_time > tracking_end {
+            tracking_end = nested[index].start_time;
+            // * Re-sorting here matches the known diffcalc output.
+            nested[index..].rotate_left(1);
+        }
+    }
+    diff.lazy_travel_time = tracking_end - start_time;
+    let span_duration = duration / slider.span_count;
+    let mut end_time_min = diff.lazy_travel_time / span_duration;
+    if end_time_min % 2.0 >= 1.0 {
+        end_time_min = 1.0 - end_time_min % 1.0;
+    } else {
+        end_time_min %= 1.0;
+    }
+    let mut lazy_end = pos.add(stack_offset).add(slider.path.position_at(end_time_min));
+    let mut cursor = pos.add(stack_offset);
+    let scaling = NORMALIZED_RADIUS / radius;
+    let count = nested.len();
+    for (index, movement_object) in nested.iter().enumerate() {
+        let i = index + 1;
+        let mut movement = movement_object.pos.add(stack_offset).sub(cursor);
+        let mut movement_len = scaling * f64::from(movement.length());
+        let mut required = f64::from(ASSUMED_SLIDER_RADIUS);
+        if i == count {
+            let lazy_movement = lazy_end.sub(cursor);
+            if lazy_movement.length() < movement.length() {
+                movement = lazy_movement;
+            }
+            movement_len = scaling * f64::from(movement.length());
+        } else if movement_object.kind == NestedKind::Repeat {
+            required = NORMALIZED_RADIUS;
+        }
+        if movement_len > required {
+            cursor = cursor.add(movement.mul(((movement_len - required) / movement_len) as f32));
+            movement_len *= (movement_len - required) / movement_len;
+            diff.lazy_travel_dist += movement_len;
+        }
+        if i == count {
+            lazy_end = cursor;
+        }
+    }
+    diff.lazy_end_pos = Some(lazy_end);
+}
+
+fn previous(objects: &[DiffObject], idx: usize, back: usize) -> Option<&DiffObject> {
+    idx.checked_sub(back + 1).and_then(|index| objects.get(index))
+}
+
+fn next(objects: &[DiffObject], idx: usize, forward: usize) -> Option<&DiffObject> {
+    objects.get(idx + forward + 1)
+}
+
+fn reverse_lerp(x: f64, start: f64, end: f64) -> f64 {
+    ((x - start) / (end - start)).clamp(0.0, 1.0)
+}
+fn smoothstep(x: f64, start: f64, end: f64) -> f64 {
+    let x = reverse_lerp(x, start, end);
+    x * x * (3.0 - 2.0 * x)
+}
+fn smootherstep(x: f64, start: f64, end: f64) -> f64 {
+    let x = reverse_lerp(x, start, end);
+    x * x * x * (x * (6.0 * x - 15.0) + 10.0)
+}
+fn smoothstep_bell_curve(x: f64, mean: f64, width: f64) -> f64 {
+    let mut new_x = x - mean;
+    new_x = if new_x > 0.0 { width - new_x } else { width + new_x };
+    smoothstep(new_x, 0.0, width)
+}
+pub fn logistic(x: f64, midpoint: f64, multiplier: f64, max: f64) -> f64 {
+    max / (1.0 + (multiplier * (midpoint - x)).exp())
+}
+fn milliseconds_to_bpm(ms: f64, delimiter: f64) -> f64 {
+    60_000.0 / (ms * delimiter)
+}
+fn lerp(start: f64, end: f64, amount: f64) -> f64 {
+    start + (end - start) * amount
+}
+fn strain_decay(ms: f64, base: f64) -> f64 {
+    base.powf(ms / 1000.0)
+}
+
+fn doubletapness(objects: &[DiffObject], osu: &[OsuObject], current: &DiffObject, next: Option<&DiffObject>, hit_window: f64) -> f64 {
+    let _ = objects;
+    let Some(next) = next else { return 0.0 };
+    let hit_window = if osu[current.base].is_spinner() { 0.0 } else { hit_window };
+    let current_delta = current.delta_time.max(1.0);
+    let next_delta = next.delta_time.max(1.0);
+    let delta_diff = (next_delta - current_delta).abs();
+    let speed_ratio = current_delta / current_delta.max(delta_diff);
+    let window_ratio = (current_delta / hit_window).min(1.0).powf(2.0);
+    1.0 - speed_ratio.powf(1.0 - window_ratio)
+}
+
+fn aim_evaluate(current: &DiffObject, diffs: &[DiffObject], osu: &[OsuObject], with_sliders: bool) -> f64 {
+    let (Some(last_last), Some(last)) = (previous(diffs, current.idx, 1), previous(diffs, current.idx, 0)) else { return 0.0 };
+    if osu[current.base].is_spinner() || osu[last.base].is_spinner() {
+        return 0.0;
+    }
+    let last_is_slider = osu[last.base].is_slider();
+    let mut current_vel = current.lazy_jump_dist / current.adjusted_delta_time;
+    if last_is_slider && with_sliders {
+        let travel_vel = last.travel_dist / last.travel_time;
+        let movement_vel = current.min_jump_dist / current.min_jump_time;
+        current_vel = current_vel.max(movement_vel + travel_vel);
+    }
+    let mut previous_vel = last.lazy_jump_dist / last.adjusted_delta_time;
+    if osu[last_last.base].is_slider() && with_sliders {
+        let travel_vel = last_last.travel_dist / last_last.travel_time;
+        let movement_vel = last.min_jump_dist / last.min_jump_time;
+        previous_vel = previous_vel.max(movement_vel + travel_vel);
+    }
+
+    let (mut wide_bonus, mut acute_bonus, mut slider_bonus, mut velocity_change_bonus, mut wiggle_bonus) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut strain = current_vel;
+    let wide = |angle: f64| smoothstep(angle, 40_f64.to_radians(), 140_f64.to_radians());
+    let acute = |angle: f64| smoothstep(angle, 140_f64.to_radians(), 40_f64.to_radians());
+
+    if let (Some(current_angle), Some(last_angle)) = (current.angle, last.angle) {
+        let angle_bonus = current_vel.min(previous_vel);
+        if current.adjusted_delta_time.max(last.adjusted_delta_time) < 1.25 * current.adjusted_delta_time.min(last.adjusted_delta_time) {
+            acute_bonus = acute(current_angle);
+            acute_bonus *= 0.08 + 0.92 * (1.0 - acute_bonus.min(acute(last_angle).powf(3.0)));
+            acute_bonus *= angle_bonus
+                * smootherstep(milliseconds_to_bpm(current.adjusted_delta_time, 2.0), 300.0, 400.0)
+                * smootherstep(current.lazy_jump_dist, NORMALIZED_DIAMETER, NORMALIZED_DIAMETER * 2.0);
+        }
+        wide_bonus = wide(current_angle);
+        wide_bonus *= 1.0 - wide_bonus.min(wide(last_angle).powf(3.0));
+        wide_bonus *= angle_bonus * smootherstep(current.lazy_jump_dist, 0.0, NORMALIZED_DIAMETER);
+        wiggle_bonus = angle_bonus
+            * smootherstep(current.lazy_jump_dist, NORMALIZED_RADIUS, NORMALIZED_DIAMETER)
+            * reverse_lerp(current.lazy_jump_dist, NORMALIZED_DIAMETER * 3.0, NORMALIZED_DIAMETER).powf(1.8)
+            * smootherstep(current_angle, 110_f64.to_radians(), 60_f64.to_radians())
+            * smootherstep(last.lazy_jump_dist, NORMALIZED_RADIUS, NORMALIZED_DIAMETER)
+            * reverse_lerp(last.lazy_jump_dist, NORMALIZED_DIAMETER * 3.0, NORMALIZED_DIAMETER).powf(1.8)
+            * smootherstep(last_angle, 110_f64.to_radians(), 60_f64.to_radians());
+        if let Some(last_2) = previous(diffs, current.idx, 2) {
+            let distance = osu[last_2.base].stacked_pos().sub(osu[last.base].stacked_pos()).length();
+            if distance < 1.0 {
+                wide_bonus *= 1.0 - 0.35 * f64::from(1.0 - distance);
+            }
+        }
+    }
+
+    if (previous_vel.max(current_vel) - 0.0).abs() >= f64::EPSILON {
+        previous_vel = (last.lazy_jump_dist + last_last.travel_dist) / last.adjusted_delta_time;
+        current_vel = (current.lazy_jump_dist + last.travel_dist) / current.adjusted_delta_time;
+        let dist_ratio = smoothstep((previous_vel - current_vel).abs() / previous_vel.max(current_vel), 0.0, 1.0);
+        let overlap_vel_buff = (NORMALIZED_DIAMETER * 1.25 / current.adjusted_delta_time.min(last.adjusted_delta_time)).min((previous_vel - current_vel).abs());
+        velocity_change_bonus = overlap_vel_buff * dist_ratio;
+        let bonus_base = current.adjusted_delta_time.min(last.adjusted_delta_time) / current.adjusted_delta_time.max(last.adjusted_delta_time);
+        velocity_change_bonus *= bonus_base.powf(2.0);
+    }
+    if last_is_slider {
+        slider_bonus = last.travel_dist / last.travel_time;
+    }
+    strain += wiggle_bonus * 1.02;
+    strain += velocity_change_bonus * 0.75;
+    strain += (acute_bonus * 2.55).max(wide_bonus * 1.5);
+    strain *= current.small_circle_bonus;
+    if with_sliders {
+        strain += slider_bonus * 1.35;
+    }
+    strain
+}
+
+fn speed_evaluate(current: &DiffObject, diffs: &[DiffObject], osu: &[OsuObject], hit_window: f64, autopilot: bool) -> f64 {
+    if osu[current.base].is_spinner() {
+        return 0.0;
+    }
+    let previous_object = previous(diffs, current.idx, 0);
+    let next_object = next(diffs, current.idx, 0);
+    let mut strain_time = current.adjusted_delta_time;
+    let doubletap = 1.0 - doubletapness(diffs, osu, current, next_object, hit_window);
+    strain_time /= ((strain_time / hit_window) / 0.93).clamp(0.92, 1.0);
+    let speed_bonus = if milliseconds_to_bpm(strain_time, 4.0) > 200.0 {
+        let base = (60_000.0 / 4.0 / 200.0 - strain_time) / 40.0;
+        0.75 * base.powf(2.0)
+    } else {
+        0.0
+    };
+    let travel_dist = previous_object.map_or(0.0, |object| object.travel_dist);
+    let threshold = NORMALIZED_DIAMETER * 1.25;
+    let dist = threshold.min(travel_dist + current.min_jump_dist);
+    let mut dist_bonus = (dist / threshold).powf(3.95) * 0.8;
+    dist_bonus *= current.small_circle_bonus.sqrt();
+    if autopilot {
+        dist_bonus = 0.0;
+    }
+    (1.0 + speed_bonus + dist_bonus) * 1000.0 / strain_time * doubletap
+}
+
+#[derive(Clone, Copy)]
+struct Island {
+    eps: f64,
+    delta: i32,
+    delta_count: i32,
+}
+
+impl Island {
+    fn new(eps: f64) -> Self { Island { eps, delta: 0, delta_count: 0 } }
+    fn with_delta(delta: i32, eps: f64) -> Self { Island { eps, delta: delta.max(25), delta_count: 1 } }
+    fn add_delta(&mut self, delta: i32) {
+        if self.delta == i32::MAX {
+            self.delta = delta.max(25);
+        }
+        self.delta_count += 1;
+    }
+    fn similar_polarity(&self, other: &Island) -> bool { self.delta_count % 2 == other.delta_count % 2 }
+    fn is_default(&self) -> bool { self.eps.abs() < f64::EPSILON && self.delta == i32::MAX && self.delta_count == 0 }
+    fn same(&self, other: &Island) -> bool { f64::from((self.delta - other.delta).abs()) < self.eps && self.delta_count == other.delta_count }
+}
+
+fn rhythm_evaluate(current: &DiffObject, diffs: &[DiffObject], osu: &[OsuObject], hit_window: f64) -> f64 {
+    const HISTORY_TIME_MAX: f64 = 5000.0;
+    const HISTORY_OBJECTS_MAX: usize = 32;
+    if osu[current.base].is_spinner() {
+        return 0.0;
+    }
+    let mut complexity_sum = 0.0;
+    let eps = hit_window * 0.3;
+    let mut island = Island::new(eps);
+    let mut previous_island = Island::new(eps);
+    let mut island_counts: Vec<(Island, usize)> = Vec::new();
+    let mut start_ratio = 0.0;
+    let mut first_delta_switch = false;
+    let historical = current.idx.min(HISTORY_OBJECTS_MAX);
+    let mut rhythm_start = 0;
+    while let Some(prev) = previous(diffs, current.idx, rhythm_start) {
+        if !(rhythm_start + 2 < historical && current.start_time - prev.start_time < HISTORY_TIME_MAX) {
+            break;
+        }
+        rhythm_start += 1;
+    }
+    if let (Some(mut prev_obj), Some(mut last_obj)) = (previous(diffs, current.idx, rhythm_start), previous(diffs, current.idx, rhythm_start + 1)) {
+        for i in (1..=rhythm_start).rev() {
+            let Some(current_obj) = previous(diffs, current.idx, i - 1) else { break };
+            let time_decay = (HISTORY_TIME_MAX - (current.start_time - current_obj.start_time)) / HISTORY_TIME_MAX;
+            let note_decay = (historical - i) as f64 / historical as f64;
+            let decay = note_decay.min(time_decay);
+            let current_delta = current_obj.delta_time.max(1e-7);
+            let prev_delta = prev_obj.delta_time.max(1e-7);
+            let last_delta = last_obj.delta_time.max(1e-7);
+            let delta_difference = prev_delta.max(current_delta) / prev_delta.min(current_delta);
+            let fraction = delta_difference - delta_difference.trunc();
+            let ratio = 1.0 + 15.0 * smoothstep_bell_curve(fraction, 0.5, 0.5).min(0.5);
+            let difference_multiplier = (2.0 - delta_difference / 8.0).clamp(0.0, 1.0);
+            let window_penalty = (((prev_delta - current_delta).abs() - eps).max(0.0) / eps).min(1.0);
+            let mut effective = window_penalty * ratio * difference_multiplier;
+
+            if first_delta_switch {
+                if (prev_delta - current_delta).abs() < eps {
+                    island.add_delta(current_delta as i32);
+                } else {
+                    if osu[current_obj.base].is_slider() {
+                        effective *= 0.125;
+                    }
+                    if osu[prev_obj.base].is_slider() {
+                        effective *= 0.3;
+                    }
+                    if island.similar_polarity(&previous_island) {
+                        effective *= 0.5;
+                    }
+                    if last_delta > prev_delta + eps && prev_delta > current_delta + eps {
+                        effective *= 0.125;
+                    }
+                    if previous_island.delta_count == island.delta_count {
+                        effective *= 0.5;
+                    }
+                    let found = island_counts.iter_mut().find(|(entry, _)| entry.same(&island)).filter(|(entry, _)| !entry.is_default());
+                    match found {
+                        Some((_, count)) => {
+                            if previous_island.same(&island) {
+                                *count += 1;
+                            }
+                            let power = logistic(f64::from(island.delta), 58.33, 0.24, 2.75);
+                            effective *= (3.0 / *count as f64).min((1.0 / *count as f64).powf(power));
+                        }
+                        None => island_counts.push((island, 1)),
+                    }
+                    let tap = doubletapness(diffs, osu, prev_obj, Some(current_obj), hit_window);
+                    effective *= 1.0 - tap * 0.75;
+                    complexity_sum += (effective * start_ratio).sqrt() * decay;
+                    start_ratio = effective;
+                    previous_island = island;
+                    if prev_delta + eps < current_delta {
+                        first_delta_switch = false;
+                    }
+                    island = Island::with_delta(current_delta as i32, eps);
+                }
+            } else if prev_delta > current_delta + eps {
+                first_delta_switch = true;
+                if osu[current_obj.base].is_slider() {
+                    effective *= 0.6;
+                }
+                if osu[prev_obj.base].is_slider() {
+                    effective *= 0.6;
+                }
+                start_ratio = effective;
+                island = Island::with_delta(current_delta as i32, eps);
+            }
+            last_obj = prev_obj;
+            prev_obj = current_obj;
+        }
+    }
+    let mut difficulty = (4.0 + complexity_sum).sqrt() / 2.0;
+    difficulty *= 1.0 - doubletapness(diffs, osu, current, next(diffs, current.idx, 0), hit_window);
+    difficulty
+}
+
+struct Flashlight {
+    scaling_factor: f64,
+    time_preempt: f64,
+    time_fade_in: f64,
+}
+
+fn opacity_at(object: &OsuObject, time: f64, hidden: bool, time_preempt: f64, time_fade_in: f64) -> f64 {
+    if time > object.start_time {
+        return 0.0;
+    }
+    let fade_in_start = object.start_time - time_preempt;
+    if hidden {
+        let fade_out_start = object.start_time - time_preempt + time_fade_in;
+        let fade_out_duration = time_preempt * 0.3;
+        ((time - fade_in_start) / time_fade_in).clamp(0.0, 1.0).min(1.0 - ((time - fade_out_start) / fade_out_duration).clamp(0.0, 1.0))
+    } else {
+        ((time - fade_in_start) / time_fade_in).clamp(0.0, 1.0)
+    }
+}
+
+impl Flashlight {
+    fn evaluate(&self, current: &DiffObject, diffs: &[DiffObject], osu: &[OsuObject], hidden: bool) -> f64 {
+        let current_object = &osu[current.base];
+        if current_object.is_spinner() {
+            return 0.0;
+        }
+        let mut small_dist_nerf = 1.0;
+        let mut cumulative_strain_time = 0.0;
+        let mut result = 0.0;
+        let mut last_obj = current;
+        let mut angle_repeat_count = 0.0;
+        for i in 0..current.idx.min(10) {
+            let Some(current_obj) = previous(diffs, current.idx, i) else { break };
+            cumulative_strain_time += last_obj.adjusted_delta_time;
+            let hit_object = &osu[current_obj.base];
+            if !hit_object.is_spinner() {
+                let jump_dist = f64::from(current_object.stacked_pos().sub(hit_object.stacked_end_pos()).length());
+                if i == 0 {
+                    small_dist_nerf = (jump_dist / 75.0).min(1.0);
+                }
+                let stack_nerf = ((current_obj.lazy_jump_dist / self.scaling_factor) / 25.0).min(1.0);
+                let opacity_bonus = 1.0 + 0.4 * (1.0 - opacity_at(current_object, hit_object.start_time, hidden, self.time_preempt, self.time_fade_in));
+                result += stack_nerf * opacity_bonus * self.scaling_factor * jump_dist / cumulative_strain_time;
+                if let (Some(a), Some(b)) = (current_obj.angle, current.angle) {
+                    if (a - b).abs() < 0.02 {
+                        angle_repeat_count += (1.0 - 0.1 * i as f64).max(0.0);
+                    }
+                }
+            }
+            last_obj = current_obj;
+        }
+        result = (small_dist_nerf * result).powf(2.0);
+        if hidden {
+            result *= 1.0 + 0.2;
+        }
+        result *= 0.2 + (1.0 - 0.2) / (angle_repeat_count + 1.0);
+        let mut slider_bonus = 0.0;
+        if let ObjectKind::Slider(slider) = &current_object.kind {
+            let pixel_travel_dist = current.lazy_travel_dist / self.scaling_factor;
+            slider_bonus = (pixel_travel_dist / current.travel_time - 0.5).max(0.0).powf(0.5);
+            slider_bonus *= pixel_travel_dist;
+            let repeats = slider.repeat_count();
+            if repeats > 0 {
+                slider_bonus /= (repeats + 1) as f64;
+            }
+        }
+        result + slider_bonus * 1.3
+    }
+}
+
+/// Strain sections shared by every skill.
+#[derive(Default)]
+struct Sections {
+    current_peak: f64,
+    current_end: f64,
+    peaks: Vec<f64>,
+    object_strains: Vec<f64>,
+}
+
+impl Sections {
+    /// Starts any sections before `current`, using `initial` for their start strain.
+    fn advance(&mut self, current: &DiffObject, mut initial: impl FnMut(f64) -> f64) {
+        if current.idx == 0 {
+            self.current_end = (current.start_time / SECTION_LENGTH).ceil() * SECTION_LENGTH;
+        }
+        while current.start_time > self.current_end {
+            self.peaks.push(self.current_peak);
+            self.current_peak = initial(self.current_end);
+            self.current_end += SECTION_LENGTH;
+        }
+    }
+    fn record(&mut self, strain: f64) {
+        self.current_peak = strain.max(self.current_peak);
+        self.object_strains.push(strain);
+    }
+    fn all_peaks(&self) -> Vec<f64> {
+        let mut peaks = self.peaks.clone();
+        peaks.push(self.current_peak);
+        peaks
+    }
+    fn count_top_weighted(&self, difficulty_value: f64) -> f64 {
+        if self.object_strains.is_empty() {
+            return 0.0;
+        }
+        let consistent_top = difficulty_value / 10.0;
+        if consistent_top.abs() <= f64::EPSILON {
+            return self.object_strains.len() as f64;
+        }
+        self.object_strains.iter().map(|s| 1.1 / (1.0 + (-10.0 * (s / consistent_top - 0.88)).exp())).sum()
+    }
+}
+
+fn osu_difficulty_value(peaks: Vec<f64>, reduced_count: usize) -> f64 {
+    let mut strains: Vec<f64> = peaks.into_iter().filter(|p| *p > 0.0).collect();
+    strains.sort_by(|a, b| b.total_cmp(a));
+    for (i, strain) in strains.iter_mut().take(reduced_count).enumerate() {
+        let clamped = f64::from((i as f32 / reduced_count as f32).clamp(0.0, 1.0));
+        let scale = lerp(1.0, 10.0, clamped).log10();
+        *strain *= lerp(0.75, 1.0, scale);
+    }
+    strains.sort_by(|a, b| b.total_cmp(a));
+    let mut difficulty = 0.0;
+    let mut weight = 1.0;
+    for strain in strains {
+        difficulty += strain * weight;
+        weight *= DECAY_WEIGHT;
+    }
+    difficulty
+}
+
+fn count_top_weighted_sliders(slider_strains: &[f64], difficulty_value: f64) -> f64 {
+    if slider_strains.is_empty() {
+        return 0.0;
+    }
+    let consistent_top = difficulty_value / 10.0;
+    if consistent_top.abs() <= f64::EPSILON {
+        return 0.0;
+    }
+    slider_strains.iter().map(|s| logistic(*s / consistent_top, 0.88, 10.0, 1.1)).sum()
+}
+
+fn difficulty_to_performance(difficulty: f64) -> f64 {
+    (5.0 * (difficulty / 0.0675).max(1.0) - 4.0).powf(3.0) / 100_000.0
+}
+
+fn difficulty_rating(value: f64) -> f64 {
+    value.sqrt() * DIFFICULTY_MULTIPLIER
+}
+
+fn star_rating(base_performance: f64) -> f64 {
+    if base_performance <= 0.00001 {
+        return 0.0;
+    }
+    PERFORMANCE_BASE_MULTIPLIER.cbrt() * STAR_RATING_MULTIPLIER * ((100_000.0 / 2.0_f64.powf(1.0 / 1.1) * base_performance).cbrt() + 4.0)
+}
+
+/// Difficulty attributes of a map, or of its first objects during a play.
+#[derive(Clone, Debug, Default)]
+pub struct Attributes {
+    pub aim: f64,
+    pub aim_difficult_slider_count: f64,
+    pub speed: f64,
+    pub flashlight: f64,
+    pub slider_factor: f64,
+    pub aim_top_weighted_slider_factor: f64,
+    pub speed_top_weighted_slider_factor: f64,
+    pub speed_note_count: f64,
+    pub aim_difficult_strain_count: f64,
+    pub speed_difficult_strain_count: f64,
+    pub ar: f64,
+    pub great_window: f64,
+    pub ok_window: f64,
+    pub meh_window: f64,
+    pub n_circles: u32,
+    pub n_sliders: u32,
+    pub n_spinners: u32,
+    pub stars: f64,
+    pub max_combo: u32,
+}
+
+impl Attributes {
+    pub fn od(&self) -> f64 {
+        (79.5 - self.great_window) / 6.0
+    }
+    pub fn n_objects(&self) -> u32 {
+        self.n_circles + self.n_sliders + self.n_spinners
+    }
+}
+
+/// A map converted once for a set of mods, ready for repeated calculations.
+pub struct Prepared {
+    pub mods: Mods,
+    pub setup: Setup,
+    pub objects: Vec<OsuObject>,
+    pub diffs: Vec<DiffObject>,
+}
+
+impl Prepared {
+    pub fn new(map: &Map, mods: Mods) -> Prepared {
+        let setup = Setup::new(map, mods);
+        let objects = convert(map, &setup, mods);
+        let diffs = difficulty_objects(&objects, &setup);
+        Prepared { mods, setup, objects, diffs }
+    }
+
+    /// Difficulty of the first `passed` objects.
+    pub fn attributes(&self, passed: usize) -> Attributes {
+        let setup = &self.setup;
+        let mods = self.mods;
+        let passed = passed.min(self.objects.len());
+        let mut attrs = Attributes {
+            ar: setup.ar,
+            great_window: setup.great_window,
+            ok_window: setup.ok_window,
+            meh_window: setup.meh_window,
+            ..Attributes::default()
+        };
+        for object in self.objects.iter().take(passed) {
+            attrs.max_combo += 1;
+            match &object.kind {
+                ObjectKind::Circle => attrs.n_circles += 1,
+                ObjectKind::Slider(slider) => {
+                    attrs.n_sliders += 1;
+                    attrs.max_combo += slider.nested.len() as u32;
+                }
+                ObjectKind::Spinner { .. } => attrs.n_spinners += 1,
+            }
+        }
+        if passed == 0 {
+            return attrs;
+        }
+
+        let hit_window = 2.0 * setup.great_window;
+        let time_fade_in = if mods.hd() { setup.time_preempt * 0.4 } else { 400.0 * (setup.time_preempt / PREEMPT_MIN).min(1.0) };
+        let flashlight = Flashlight { scaling_factor: 52.0 / setup.radius, time_preempt: setup.time_preempt, time_fade_in };
+
+        let (mut aim, mut aim_no_sliders, mut speed, mut fl) = (Sections::default(), Sections::default(), Sections::default(), Sections::default());
+        let (mut aim_strain, mut aim_ns_strain, mut speed_strain, mut speed_rhythm, mut fl_strain) = (0.0, 0.0, 0.0, 0.0, 0.0);
+        let (mut aim_sliders, mut aim_ns_sliders, mut speed_sliders) = (Vec::new(), Vec::new(), Vec::new());
+        let diffs = &self.diffs;
+        let osu = &self.objects;
+
+        for current in diffs.iter().take(passed - 1) {
+            let previous_start = previous(diffs, current.idx, 0).map_or(0.0, |p| p.start_time);
+            let is_slider = osu[current.base].is_slider();
+
+            aim.advance(current, |time| aim_strain * strain_decay(time - previous_start, 0.15));
+            aim_strain *= strain_decay(current.delta_time, 0.15);
+            aim_strain += aim_evaluate(current, diffs, osu, true) * 26.0;
+            if is_slider {
+                aim_sliders.push(aim_strain);
+            }
+            aim.record(aim_strain);
+
+            aim_no_sliders.advance(current, |time| aim_ns_strain * strain_decay(time - previous_start, 0.15));
+            aim_ns_strain *= strain_decay(current.delta_time, 0.15);
+            aim_ns_strain += aim_evaluate(current, diffs, osu, false) * 26.0;
+            if is_slider {
+                aim_ns_sliders.push(aim_ns_strain);
+            }
+            aim_no_sliders.record(aim_ns_strain);
+
+            speed.advance(current, |time| (speed_strain * speed_rhythm) * strain_decay(time - previous_start, 0.3));
+            speed_strain *= strain_decay(current.adjusted_delta_time, 0.3);
+            speed_strain += speed_evaluate(current, diffs, osu, hit_window, mods.ap()) * 1.47;
+            speed_rhythm = rhythm_evaluate(current, diffs, osu, hit_window);
+            let total = speed_strain * speed_rhythm;
+            if is_slider {
+                speed_sliders.push(total);
+            }
+            speed.record(total);
+
+            fl.advance(current, |time| fl_strain * strain_decay(time - previous_start, 0.15));
+            fl_strain *= strain_decay(current.delta_time, 0.15);
+            fl_strain += flashlight.evaluate(current, diffs, osu, mods.hd()) * 0.05512;
+            fl.record(fl_strain);
+        }
+
+        let aim_value = osu_difficulty_value(aim.all_peaks(), 10);
+        let aim_difficult_strain_count = aim.count_top_weighted(aim_value);
+        let difficult_sliders = {
+            let max = aim_sliders.iter().copied().fold(0.0, f64::max);
+            if aim_sliders.is_empty() || max.abs() <= f64::EPSILON {
+                0.0
+            } else {
+                aim_sliders.iter().map(|strain| 1.0 / (1.0 + (-(strain / max * 12.0 - 6.0)).exp())).sum()
+            }
+        };
+        let aim_ns_value = osu_difficulty_value(aim_no_sliders.all_peaks(), 10);
+        let aim_ns_top_sliders = count_top_weighted_sliders(&aim_ns_sliders, aim_ns_value);
+        let aim_ns_strain_count = aim_no_sliders.count_top_weighted(aim_ns_value);
+        let aim_top_weighted_slider_factor = aim_ns_top_sliders / (aim_ns_strain_count - aim_ns_top_sliders).max(1.0);
+        let slider_factor = if aim_value > 0.0 { difficulty_rating(aim_ns_value) / difficulty_rating(aim_value) } else { 1.0 };
+
+        let speed_value = osu_difficulty_value(speed.all_peaks(), 5);
+        let speed_top_sliders = count_top_weighted_sliders(&speed_sliders, speed_value);
+        let speed_difficult_strain_count = speed.count_top_weighted(speed_value);
+        let speed_top_weighted_slider_factor = speed_top_sliders / (speed_difficult_strain_count - speed_top_sliders).max(1.0);
+
+        let mechanical = {
+            let aim_perf = difficulty_to_performance(difficulty_rating(aim_value));
+            let speed_perf = difficulty_to_performance(difficulty_rating(speed_value));
+            star_rating((aim_perf.powf(1.1) + speed_perf.powf(1.1)).powf(1.0 / 1.1))
+        };
+
+        let rating = Rating {
+            mods,
+            total_hits: attrs.n_objects(),
+            approach_rate: attrs.ar,
+            overall_difficulty: attrs.od(),
+            mechanical,
+            slider_factor,
+        };
+        let aim_rating = rating.aim(aim_value);
+        let speed_rating = rating.speed(speed_value);
+        let fl_rating = if mods.fl() { rating.flashlight(fl.all_peaks().iter().sum()) } else { 0.0 };
+
+        let base = (difficulty_to_performance(aim_rating).powf(1.1)
+            + difficulty_to_performance(speed_rating).powf(1.1)
+            + (25.0 * fl_rating.powf(2.0)).powf(1.1))
+        .powf(1.0 / 1.1);
+
+        attrs.aim = aim_rating;
+        attrs.aim_difficult_slider_count = difficult_sliders;
+        attrs.speed = speed_rating;
+        attrs.flashlight = fl_rating;
+        attrs.slider_factor = slider_factor;
+        attrs.aim_top_weighted_slider_factor = aim_top_weighted_slider_factor;
+        attrs.speed_top_weighted_slider_factor = speed_top_weighted_slider_factor;
+        attrs.aim_difficult_strain_count = aim_difficult_strain_count;
+        attrs.speed_difficult_strain_count = speed_difficult_strain_count;
+        attrs.stars = star_rating(base);
+        attrs.speed_note_count = {
+            let max = speed.object_strains.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if speed.object_strains.is_empty() || max <= 0.0 {
+                0.0
+            } else {
+                speed.object_strains.iter().fold(0.0, |sum, strain| sum + 1.0 / (1.0 + (-(strain / max * 12.0 - 6.0)).exp()))
+            }
+        };
+        attrs
+    }
+}
+
+struct Rating {
+    mods: Mods,
+    total_hits: u32,
+    approach_rate: f64,
+    overall_difficulty: f64,
+    mechanical: f64,
+    slider_factor: f64,
+}
+
+pub fn visibility_bonus(approach_rate: f64, visibility_factor: Option<f64>, slider_factor: Option<f64>) -> f64 {
+    let mut bonus = 0.04 * (12.0 - approach_rate.max(7.0));
+    bonus *= visibility_factor.unwrap_or(1.0);
+    let slider_visibility = slider_factor.unwrap_or(1.0).powf(3.0);
+    if approach_rate < 7.0 {
+        bonus += 0.045 * (7.0 - approach_rate.max(0.0)) * slider_visibility;
+    }
+    if approach_rate < 0.0 {
+        bonus += 0.1 * (1.0 - 1.5_f64.powf(approach_rate)) * slider_visibility;
+    }
+    bonus
+}
+
+impl Rating {
+    fn length_bonus(&self) -> f64 {
+        let hits = f64::from(self.total_hits);
+        0.95 + 0.4 * (hits / 2000.0).min(1.0) + if self.total_hits > 2000 { (hits / 2000.0).log10() * 0.5 } else { 0.0 }
+    }
+
+    fn visibility_factor(&self, start_low: f64) -> f64 {
+        let mechanical_factor = reverse_lerp(self.mechanical, 5.0, 10.0);
+        let starting_point = start_low * (1.0 - mechanical_factor) + 10.33 * mechanical_factor;
+        reverse_lerp(self.approach_rate, 11.5, starting_point)
+    }
+
+    fn aim(&self, value: f64) -> f64 {
+        if self.mods.ap() {
+            return 0.0;
+        }
+        let mut rating = difficulty_rating(value);
+        if self.mods.td() {
+            rating = rating.powf(0.8);
+        }
+        if self.mods.rx() {
+            rating *= 0.9;
+        }
+        let mut multiplier = 1.0;
+        let ar_factor = if self.mods.rx() {
+            0.0
+        } else if self.approach_rate > 10.33 {
+            0.3 * (self.approach_rate - 10.33)
+        } else if self.approach_rate < 8.0 {
+            0.05 * (8.0 - self.approach_rate)
+        } else {
+            0.0
+        };
+        multiplier += ar_factor * self.length_bonus();
+        if self.mods.hd() {
+            multiplier += visibility_bonus(self.approach_rate, Some(self.visibility_factor(9.0)), Some(self.slider_factor));
+        }
+        multiplier *= 0.98 + self.overall_difficulty.max(0.0).powf(2.0) / 2500.0;
+        rating * multiplier.cbrt()
+    }
+
+    fn speed(&self, value: f64) -> f64 {
+        if self.mods.rx() {
+            return 0.0;
+        }
+        let mut rating = difficulty_rating(value);
+        if self.mods.ap() {
+            rating *= 0.5;
+        }
+        let mut multiplier = 1.0;
+        let ar_factor = if self.mods.ap() { 0.0 } else if self.approach_rate > 10.33 { 0.3 * (self.approach_rate - 10.33) } else { 0.0 };
+        multiplier += ar_factor * self.length_bonus();
+        if self.mods.hd() {
+            multiplier += visibility_bonus(self.approach_rate, Some(self.visibility_factor(10.0)), None);
+        }
+        multiplier *= 0.95 + self.overall_difficulty.max(0.0).powf(2.0) / 750.0;
+        rating * multiplier.cbrt()
+    }
+
+    fn flashlight(&self, value: f64) -> f64 {
+        let mut rating = difficulty_rating(value);
+        if self.mods.td() {
+            rating = rating.powf(0.8);
+        }
+        if self.mods.rx() {
+            rating *= 0.7;
+        } else if self.mods.ap() {
+            rating *= 0.4;
+        }
+        let hits = f64::from(self.total_hits);
+        let mut multiplier = 0.7 + 0.1 * (hits / 200.0).min(1.0)
+            + if self.total_hits > 200 { 0.2 * (f64::from(self.total_hits - 200) / 200.0).min(1.0) } else { 0.0 };
+        multiplier *= 0.98 + self.overall_difficulty.max(0.0).powf(2.0) / 2500.0;
+        rating * multiplier.sqrt()
+    }
+}

@@ -284,6 +284,8 @@ function openSettings() {
   draftFolder = state.settings.folder;
   $("player").value = state.settings.player;
   $("default-folder").textContent = state.settings.defaultFolder || "not found";
+  $("detected-line").hidden = !state.settings.detectedFolder;
+  $("detected-folder").textContent = state.settings.detectedFolder || "";
   $("settings-error").hidden = true;
   renderDraft();
   $("settings").showModal();
@@ -378,9 +380,83 @@ function medianOf(values) {
   return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
+function clock(ms) {
+  const seconds = Math.max(0, Math.round(ms / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+
+function svgElement(tag, attributes) {
+  const node = document.createElementNS(SVG, tag);
+  for (const [key, value] of Object.entries(attributes)) node.setAttribute(key, value);
+  return node;
+}
+
+// pp so far, if-FC and SS values, a graph of pp over the play, and why it dropped.
+function renderPp(live) {
+  const pp = live.pp;
+  const playing = Boolean(live.play);
+  $("live-stars").hidden = !pp || !pp.found || playing;
+  if (pp && pp.found && !playing && pp.stars !== undefined) {
+    $("live-stars").textContent = `${pp.stars.toFixed(2)}★ · SS ${pp.ss.toFixed(0)}pp without mods`;
+  } else if (pp && !pp.found && !playing) {
+    $("live-stars").hidden = false;
+    $("live-stars").textContent = "pp unavailable: this map's .osu file was not found in osu!.db.";
+  }
+
+  const panel = $("pp-panel");
+  panel.hidden = !playing || !pp || !pp.found || pp.stars === undefined;
+  if (panel.hidden) return;
+
+  $("pp-now").textContent = pp.pp === undefined ? "0.0" : pp.pp.toFixed(1);
+  $("pp-fc").textContent = pp.fc === undefined ? "–" : `${pp.fc.toFixed(1)}pp`;
+  $("pp-ss").textContent = `${pp.ss.toFixed(1)}pp · ${pp.stars.toFixed(2)}★`;
+
+  const graph = $("pp-graph");
+  graph.replaceChildren();
+  const points = pp.graph;
+  if (points.length) {
+    const width = 600;
+    const height = 120;
+    const pad = 6;
+    const start = points[0][0];
+    const end = Math.max(points[points.length - 1][0], start + 10000);
+    const top = Math.max(1, pp.fc || 0, ...points.map((point) => point[1])) * 1.08;
+    const x = (time) => pad + ((time - start) / (end - start)) * (width - 2 * pad);
+    const y = (value) => height - pad - (value / top) * (height - 2 * pad);
+    const line = points.map(([time, value], index) => `${index ? "L" : "M"}${x(time).toFixed(1)},${y(value).toFixed(1)}`).join("");
+    const last = points[points.length - 1];
+    graph.append(svgElement("path", { class: "area", d: `${line}L${x(last[0]).toFixed(1)},${height - pad}L${x(start).toFixed(1)},${height - pad}Z` }));
+    if (pp.fc) graph.append(svgElement("line", { class: "fc", x1: pad, x2: width - pad, y1: y(pp.fc), y2: y(pp.fc) }));
+    graph.append(svgElement("path", { class: "line", d: line }));
+    for (const drop of pp.drops) {
+      const marker = svgElement("circle", { class: "drop", cx: x(drop.time), cy: y(drop.after), r: 3.5 });
+      const title = svgElement("title", {});
+      title.textContent = `${clock(drop.time)} ${drop.reason}: −${(drop.before - drop.after).toFixed(1)}pp`;
+      marker.append(title);
+      graph.append(marker);
+    }
+  }
+
+  const list = $("pp-drops");
+  list.replaceChildren();
+  for (const drop of [...pp.drops].reverse().slice(0, 12)) {
+    const item = element("li");
+    item.append(
+      element("span", "when", clock(drop.time)),
+      element("span", "loss", `−${(drop.before - drop.after).toFixed(1)}pp`),
+      element("span", "why", drop.reason),
+      element("span", "detail", drop.detail),
+    );
+    list.append(item);
+  }
+}
+
 function renderLive() {
   const live = state.live;
   if (!live) return;
+  renderPp(live);
   const [label, tone] = LIVE_STATES[live.state] || LIVE_STATES.idle;
   $("live-state").textContent = label;
   $("live-state").className = `chip ${tone}`;
@@ -458,6 +534,12 @@ tauri.event.listen("detected-play", (event) => {
 });
 
 tauri.event.listen("auto-apply-status", refreshCalibration);
+
+// A running osu! client revealed its install folder.
+tauri.event.listen("settings-changed", async () => {
+  state.settings = JSON.parse(await invoke("settings"));
+  render();
+});
 
 tauri.webview.getCurrentWebview().onDragDropEvent((event) => {
   const type = event.payload.type;

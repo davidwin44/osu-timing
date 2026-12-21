@@ -38,6 +38,10 @@ done
 check analyze-real-json bash -c "'$bin' analyze '$fixtures/real.osr' --json | sed 's|$fixtures|FIXTURES|g'"
 check wrong-map "$bin" analyze "$fixtures/early.osr" "$fixtures/real.osu"
 
+# Stars and pp. These match rosu-pp 4.0, the reference the pp code is ported from.
+check pp-nomod "$bin" pp "$fixtures/real.osu"
+check pp-hdhrdt "$bin" pp "$fixtures/real.osu" --mods 88
+
 # Map lookup through osu!.db in each stored layout, with a moved Songs folder.
 for version in 20250108 20191105 20131001; do
     install=$work/osu-$version

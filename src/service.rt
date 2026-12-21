@@ -163,6 +163,9 @@ pub fn library_roots(settings: &Settings, replay_path: Option<&Path>) -> Vec<Pat
     if let Some(folder) = replay_path.and_then(Path::parent).and_then(library::data_root) {
         add(folder);
     }
+    if let Some(folder) = &settings.detected {
+        add(folder.clone());
+    }
     if let Some(root) = settings::default_root() {
         add(root);
     }
@@ -392,6 +395,7 @@ impl Backend {
             .optional_string("folder", folder.as_deref())
             .string("player", &self.settings.player)
             .optional_string("defaultFolder", default_root.as_deref())
+            .optional_string("detectedFolder", self.settings.detected.as_ref().map(|folder| folder.display().to_string()).as_deref())
             .finish()
     }
 
@@ -401,12 +405,36 @@ impl Backend {
             Some(chosen) => Some(library::data_root(chosen).ok_or("Choose the osu!stable folder that contains osu!.db and Data.")?),
             None => None,
         };
-        let proposed = Settings { enabled, auto_apply, folder, player: player.trim().to_string() };
+        let proposed = Settings { enabled, auto_apply, folder, player: player.trim().to_string(), detected: self.settings.detected.clone() };
         let reset = self.settings.auto_apply != proposed.auto_apply || self.settings.folder != proposed.folder || self.settings.player != proposed.player;
         proposed.save()?;
         self.settings = proposed;
         if reset { self.auto_apply.clear(); }
         Ok(self.settings_json())
+    }
+
+    /// The `.osu` text of the difficulty with this MD5, for live pp.
+    pub fn map_text(&mut self, md5: &str) -> Option<String> {
+        let never = AtomicBool::new(false);
+        let roots = library_roots(&self.settings, None);
+        let mut libraries: Vec<Library> = roots.into_iter().map(|root| self.take_library(root)).collect();
+        let found = libraries.iter_mut().find_map(|library| library.find(md5, &never));
+        self.libraries.extend(libraries);
+        found.map(|found| found.text)
+    }
+
+    /// Remembers the folder of a running osu!stable client. Returns true when
+    /// it is new, so the replay watcher can start watching it.
+    pub fn set_detected(&mut self, executable: &Path) -> bool {
+        let Some(folder) = executable.parent().and_then(library::data_root) else { return false };
+        if self.settings.detected.as_ref() == Some(&folder) {
+            return false;
+        }
+        self.settings.detected = Some(folder);
+        if let Err(error) = self.settings.save() {
+            self.warning = Some(error);
+        }
+        true
     }
 
     /// The osu!stable folders the watcher polls.

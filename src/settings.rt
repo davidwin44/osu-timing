@@ -14,11 +14,13 @@ pub struct Settings {
     pub folder: Option<PathBuf>,
     /// Only replays by this player are detected, when set.
     pub player: String,
+    /// The folder of the osu!stable client last seen running.
+    pub detected: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { enabled: true, auto_apply: true, folder: None, player: String::new() }
+        Self { enabled: true, auto_apply: true, folder: None, player: String::new(), detected: None }
     }
 }
 
@@ -40,6 +42,7 @@ impl Settings {
                 "autoApply" => settings.auto_apply = value != "false",
                 "folder" if !value.is_empty() => settings.folder = Some(PathBuf::from(value)),
                 "player" => settings.player = value.trim().to_string(),
+                "detected" if !value.is_empty() => settings.detected = Some(PathBuf::from(value)),
                 _ => (),
             }
         }
@@ -49,7 +52,11 @@ impl Settings {
     pub fn save(&self) -> Result<(), String> {
         let folder = self.folder.as_ref().map(|folder| folder.display().to_string()).unwrap_or_default();
         let player: String = self.player.chars().filter(|c| *c != '\n' && *c != '\r').collect();
-        storage::save(FILE, &format!("enabled={}\nautoApply={}\nfolder={}\nplayer={}\n", self.enabled, self.auto_apply, folder, player))
+        let detected = self.detected.as_ref().map(|folder| folder.display().to_string()).unwrap_or_default();
+        storage::save(
+            FILE,
+            &format!("enabled={}\nautoApply={}\nfolder={}\nplayer={}\ndetected={}\n", self.enabled, self.auto_apply, folder, player, detected),
+        )
     }
 }
 

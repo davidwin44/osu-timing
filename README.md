@@ -6,7 +6,7 @@ Review osu!standard replays to see your tap timing and calibrate your universal 
 
 1. Open **OsuTiming.exe** on Windows 10 or 11 (64-bit) with **Auto-detect finished plays** checked.
 2. Leave the app open while you play osu!standard. When osu! saves a completed play, the app updates the timing chart and adds eligible song measurements to the calibration.
-3. For a custom install or library, open **Watch settings → Choose folder** and select the osu! data folder. You can also enter your osu! username to filter out other players’ recently saved replays.
+3. The app finds your osu!stable folder from the running game, wherever it is installed, and remembers it. To use another install, open **Watch settings → Choose folder** and select the osu! data folder. You can also enter your osu! username to filter out other players’ recently saved replays.
 
 The app watches osu!stable’s `Data/r` directory. The game needs to save replay data for a play to appear automatically. Stable can omit plays outside its local leaderboard. [Stable replay storage](https://osu.ppy.sh/wiki/en/Gameplay/Replay#local-solo) · [Stable replay retention](https://github.com/ppy/osu-stable-issues/issues/833)
 
@@ -31,6 +31,12 @@ Timing uses unambiguous circle presses. A song qualifies when the app matches at
 While osu!stable is running, the **Live** card shows each hit as you play: a hit-error bar with your 300, 100 and 50 windows for the current map and mods, the average of your last 30 hits, and the play's unstable rate, mean and median error, early/late split, combo and accuracy. After a play it keeps the results until you start another map, and it compares the play with your calibration songs.
 
 The app reads this from osu!stable's memory, the way stream overlays such as tosu do. It only reads: it never writes to the game or sends input. It finds byte patterns in the game's code and follows fixed pointer offsets from there, so an osu! update can move them; the card then says the live data was not found until the patterns are updated in `src/live.rt`. osu!'s rules forbid third-party programs that give an advantage. This display is not an official osu! feature, and its use is at your own risk. [osu! rules](https://osu.ppy.sh/wiki/en/Rules)
+
+### Live pp
+
+While you play, the Live card also shows the pp of the play so far, what it would be with a full combo at your current accuracy, and SS pp for the map and mods. A graph traces pp through the play, and each drop is listed with the reason: a miss and the combo it broke, a slider break (combo lost without a miss), a 100 or 50, combo staying below full combo (pp treats lost combo as likely slider breaks), or an easier section. In song select it shows the selected map's stars and SS pp. The map comes from your osu!.db and Songs folder.
+
+The difficulty and pp calculation in `src/curve.rt`, `src/ppmap.rt`, `src/ppdiff.rt` and `src/ppperf.rt` is a Rattle port of [rosu-pp](https://github.com/MaxOhn/rosu-pp) 4.0 and the slider curves of [rosu-map](https://github.com/MaxOhn/rosu-map), which follow osu!lazer's current pp system. Over 2,500 maps and 307,648 comparisons across mod combinations, partial plays and accuracies, the port gave the same stars and pp as rosu-pp bit for bit. Without the score value, misses are estimated from combo, as rosu-pp does by default, so pp can differ slightly from the osu! website for plays with slider breaks.
 
 ## Build the Windows app
 
@@ -63,3 +69,7 @@ bash tests/run.sh
 ```
 
 This builds in Rattle's Rust dialect without formal proofs. `tests/run.sh` compares the command line's output for the replays in `tests/fixtures` with `tests/expected`, and builds small fake osu!stable folders to test `osu!.db` lookup and replay detection. `cargo test --manifest-path desktop/Cargo.toml` runs unit tests of the same modules on Windows.
+
+## Credits
+
+The pp calculation is ported from rosu-pp (MIT License, Copyright (c) 2021 Max) and rosu-map (MIT License, Copyright (c) 2024 MaxOhn). Their licenses are in `licenses/`. The live memory patterns follow those maintained by the [tosu](https://github.com/tosuapp/tosu) project.

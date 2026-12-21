@@ -1,0 +1,332 @@
+//! osu!standard performance points for osu!stable scores.
+//!
+//! Ported from rosu-pp 4.0 (MIT License, Copyright (c) 2021 Max; see licenses/rosu-pp.txt), following
+//! osu!lazer's performance calculator. Stable scores use classic slider
+//! accuracy, and misses are estimated from combo since no score is given.
+
+use std::f64::consts::PI;
+
+use crate::ppdiff::{Attributes, Mods, PERFORMANCE_BASE_MULTIPLIER, logistic};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Hits {
+    pub n300: u32,
+    pub n100: u32,
+    pub n50: u32,
+    pub misses: u32,
+}
+
+impl Hits {
+    pub fn total(&self) -> u32 {
+        self.n300 + self.n100 + self.n50 + self.misses
+    }
+    pub fn accuracy(&self) -> f64 {
+        let total = self.total();
+        if total == 0 {
+            return 0.0;
+        }
+        f64::from(6 * self.n300 + 2 * self.n100 + self.n50) / f64::from(6 * total)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Performance {
+    pub pp: f64,
+    pub aim: f64,
+    pub speed: f64,
+    pub accuracy: f64,
+    pub flashlight: f64,
+    pub effective_miss_count: f64,
+}
+
+fn reverse_lerp(x: f64, start: f64, end: f64) -> f64 {
+    ((x - start) / (end - start)).clamp(0.0, 1.0)
+}
+
+fn smoothstep(x: f64, start: f64, end: f64) -> f64 {
+    let x = reverse_lerp(x, start, end);
+    x * x * (3.0 - 2.0 * x)
+}
+
+fn difficulty_to_performance(difficulty: f64) -> f64 {
+    (5.0 * (difficulty / 0.0675).max(1.0) - 4.0).powf(3.0) / 100_000.0
+}
+
+fn erf(x: f64) -> f64 {
+    if x.abs() <= f64::EPSILON {
+        return 0.0;
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { 1.0 } else { -1.0 };
+    }
+    let t = 1.0 / (1.0 + 0.3275911 * x.abs());
+    let tau = t * (0.254829592 + t * (-0.284496736 + t * (1.421413741 + t * (-1.453152027 + t * 1.061405429))));
+    let result = 1.0 - tau * (-x * x).exp();
+    if x >= 0.0 { result } else { -result }
+}
+
+fn erf_inv(mut x: f64) -> f64 {
+    if x <= -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x >= 1.0 {
+        return f64::INFINITY;
+    }
+    if x.abs() <= f64::EPSILON {
+        return 0.0;
+    }
+    const A: f64 = 0.147;
+    let sign = x.signum();
+    x = x.abs();
+    let ln = (1.0 - x * x).ln();
+    let t1 = 2.0 / (PI * A) + ln / 2.0;
+    let t2 = ln / A;
+    let base = (t1 * t1 - t2).sqrt() - t1;
+    let correction = if x >= 0.85 { ((x - 0.85) / 0.293).powf(8.0) } else { 0.0 };
+    sign * (base.sqrt() + correction)
+}
+
+/// Performance of a stable score. `combo` is the score's maximum combo.
+pub fn calculate(attrs: &Attributes, mods: Mods, hits: Hits, combo: u32) -> Performance {
+    let total_hits = hits.total();
+    if total_hits == 0 {
+        return Performance::default();
+    }
+    let calculator = Calculator { attrs, mods, hits, combo: combo.min(attrs.max_combo.saturating_sub(hits.misses)), acc: hits.accuracy() };
+    calculator.calculate()
+}
+
+struct Calculator<'a> {
+    attrs: &'a Attributes,
+    mods: Mods,
+    hits: Hits,
+    combo: u32,
+    acc: f64,
+}
+
+impl Calculator<'_> {
+    fn total_hits(&self) -> f64 {
+        f64::from(self.hits.total())
+    }
+
+    fn total_imperfect_hits(&self) -> f64 {
+        f64::from(self.hits.n100 + self.hits.n50 + self.hits.misses)
+    }
+
+    fn length_bonus(&self) -> f64 {
+        let hits = self.total_hits();
+        0.95 + 0.4 * (hits / 2000.0).min(1.0) + if hits > 2000.0 { (hits / 2000.0).log10() * 0.5 } else { 0.0 }
+    }
+
+    fn calculate(&self) -> Performance {
+        let attrs = self.attrs;
+        let mut effective_miss_count = self.combo_based_miss_count();
+        effective_miss_count = effective_miss_count.max(f64::from(self.hits.misses));
+        effective_miss_count = effective_miss_count.min(self.total_hits());
+
+        let mut multiplier = PERFORMANCE_BASE_MULTIPLIER;
+        if self.mods.nf() {
+            multiplier *= (1.0 - 0.02 * effective_miss_count).max(0.9);
+        }
+        if self.mods.so() {
+            multiplier *= 1.0 - (f64::from(attrs.n_spinners) / self.total_hits()).powf(0.85);
+        }
+        if self.mods.rx() {
+            let od = attrs.od();
+            let (n100_mult, n50_mult) = if od > 0.0 { (0.75 * (1.0 - od / 13.33).max(0.0), (1.0 - (od / 13.33).powf(5.0)).max(0.0)) } else { (1.0, 1.0) };
+            effective_miss_count = (effective_miss_count + f64::from(self.hits.n100) * n100_mult + f64::from(self.hits.n50) * n50_mult).min(self.total_hits());
+        }
+
+        let speed_deviation = self.speed_deviation();
+        let aim = self.aim_value(effective_miss_count);
+        let speed = self.speed_value(speed_deviation, effective_miss_count);
+        let accuracy = self.accuracy_value();
+        let flashlight = self.flashlight_value(effective_miss_count);
+        let pp = (aim.powf(1.1) + speed.powf(1.1) + accuracy.powf(1.1) + flashlight.powf(1.1)).powf(1.0 / 1.1) * multiplier;
+        Performance { pp, aim, speed, accuracy, flashlight, effective_miss_count }
+    }
+
+    fn combo_based_miss_count(&self) -> f64 {
+        let attrs = self.attrs;
+        let misses = f64::from(self.hits.misses);
+        if attrs.n_sliders == 0 {
+            return misses;
+        }
+        let mut miss_count = misses;
+        // * In classic scores dropped slider ends can't be known, so 10% of sliders are assumed.
+        let full_combo_threshold = f64::from(attrs.max_combo) - 0.1 * f64::from(attrs.n_sliders);
+        if f64::from(self.combo) < full_combo_threshold {
+            miss_count = full_combo_threshold / f64::from(self.combo).max(1.0);
+        }
+        miss_count = miss_count.min(self.total_imperfect_hits());
+        let max_slider_breaks = attrs.n_sliders.min(attrs.max_combo.saturating_sub(self.combo) / 2);
+        if miss_count - misses > f64::from(max_slider_breaks) {
+            miss_count = f64::from(self.hits.misses + max_slider_breaks);
+        }
+        miss_count
+    }
+
+    fn estimated_slider_breaks(&self, top_weighted_slider_factor: f64, effective_miss_count: f64) -> f64 {
+        if self.hits.n100 == 0 {
+            return 0.0;
+        }
+        let n100 = f64::from(self.hits.n100);
+        let missed_combo_percent = 1.0 - f64::from(self.combo) / f64::from(self.attrs.max_combo);
+        let mut breaks = (effective_miss_count * top_weighted_slider_factor).min(n100);
+        let ok_adjustment = ((n100 - breaks) + 0.5) / n100;
+        breaks *= smoothstep(effective_miss_count, 1.0, 2.0);
+        breaks * ok_adjustment * logistic(missed_combo_percent, 0.33, 15.0, 1.0)
+    }
+
+    fn miss_penalty(miss_count: f64, difficult_strain_count: f64) -> f64 {
+        0.96 / ((miss_count / (4.0 * difficult_strain_count.ln().powf(0.94))) + 1.0)
+    }
+
+    fn aim_value(&self, effective_miss_count: f64) -> f64 {
+        if self.mods.ap() {
+            return 0.0;
+        }
+        let attrs = self.attrs;
+        let mut aim_difficulty = attrs.aim;
+        if attrs.n_sliders > 0 && attrs.aim_difficult_slider_count > 0.0 {
+            // * Classic scores count all missing combo as dropped difficult sliders.
+            let dropped = self.total_imperfect_hits()
+                .min(f64::from(attrs.max_combo - self.combo))
+                .clamp(0.0, attrs.aim_difficult_slider_count);
+            let slider_nerf = (1.0 - attrs.slider_factor) * (1.0 - dropped / attrs.aim_difficult_slider_count).powf(3.0) + attrs.slider_factor;
+            aim_difficulty *= slider_nerf;
+        }
+        let mut value = difficulty_to_performance(aim_difficulty);
+        value *= self.length_bonus();
+        if effective_miss_count > 0.0 {
+            let breaks = self.estimated_slider_breaks(attrs.aim_top_weighted_slider_factor, effective_miss_count);
+            let relevant = (effective_miss_count + breaks).min(self.total_imperfect_hits());
+            value *= Self::miss_penalty(relevant, attrs.aim_difficult_strain_count);
+        }
+        value * self.acc
+    }
+
+    fn speed_value(&self, speed_deviation: Option<f64>, effective_miss_count: f64) -> f64 {
+        let Some(deviation) = speed_deviation.filter(|_| !self.mods.rx()) else { return 0.0 };
+        let attrs = self.attrs;
+        let mut value = difficulty_to_performance(attrs.speed);
+        let total_hits = self.total_hits();
+        value *= self.length_bonus();
+        if effective_miss_count > 0.0 {
+            let breaks = self.estimated_slider_breaks(attrs.speed_top_weighted_slider_factor, effective_miss_count);
+            let relevant = (effective_miss_count + breaks).min(self.total_imperfect_hits());
+            value *= Self::miss_penalty(relevant, attrs.speed_difficult_strain_count);
+        }
+        value *= self.speed_high_deviation_nerf(deviation);
+
+        // * Accuracy assuming the worst case: every mistake was on a speed note.
+        let relevant_total_diff = (total_hits - attrs.speed_note_count).max(0.0);
+        let (n300, n100, n50) = (f64::from(self.hits.n300), f64::from(self.hits.n100), f64::from(self.hits.n50));
+        let relevant_n300 = (n300 - relevant_total_diff).max(0.0);
+        let relevant_n100 = (n100 - (relevant_total_diff - n300).max(0.0)).max(0.0);
+        let relevant_n50 = (n50 - (relevant_total_diff - (n300 + n100)).max(0.0)).max(0.0);
+        let relevant_acc = if attrs.speed_note_count.abs() <= f64::EPSILON {
+            0.0
+        } else {
+            (relevant_n300 * 6.0 + relevant_n100 * 2.0 + relevant_n50) / (attrs.speed_note_count * 6.0)
+        };
+        value * ((self.acc + relevant_acc) / 2.0).powf((14.5 - attrs.od()) / 2.0)
+    }
+
+    fn accuracy_value(&self) -> f64 {
+        if self.mods.rx() {
+            return 0.0;
+        }
+        let attrs = self.attrs;
+        // * Only hit circles count here: they test hitting the timing window.
+        let with_acc = attrs.n_circles;
+        let hits = &self.hits;
+        let mut better_acc = if with_acc > 0 {
+            f64::from((hits.n300 as i32 - (hits.total() as i32 - with_acc as i32).max(0)) * 6 + hits.n100 as i32 * 2 + hits.n50 as i32)
+                / f64::from(with_acc * 6)
+        } else {
+            0.0
+        };
+        if better_acc < 0.0 {
+            better_acc = 0.0;
+        }
+        let mut value = 1.52163_f64.powf(attrs.od()) * better_acc.powf(24.0) * 2.83;
+        value *= (f64::from(with_acc) / 1000.0).powf(0.3).min(1.15);
+        if self.mods.hd() {
+            value *= 1.0 + 0.08 * reverse_lerp(attrs.ar, 11.5, 10.0);
+        }
+        if self.mods.fl() {
+            value *= 1.02;
+        }
+        value
+    }
+
+    fn flashlight_value(&self, effective_miss_count: f64) -> f64 {
+        if !self.mods.fl() {
+            return 0.0;
+        }
+        let attrs = self.attrs;
+        let mut value = 25.0 * attrs.flashlight.powf(2.0);
+        let total_hits = self.total_hits();
+        if effective_miss_count > 0.0 {
+            value *= 0.97 * (1.0 - (effective_miss_count / total_hits).powf(0.775)).powf(effective_miss_count.powf(0.875));
+        }
+        let combo_scaling = if attrs.max_combo == 0 {
+            1.0
+        } else {
+            (f64::from(self.combo).powf(0.8) / f64::from(attrs.max_combo).powf(0.8)).min(1.0)
+        };
+        value *= combo_scaling;
+        value * (0.5 + self.acc / 2.0)
+    }
+
+    fn speed_deviation(&self) -> Option<f64> {
+        let hits = &self.hits;
+        if hits.n300 + hits.n100 + hits.n50 == 0 {
+            return None;
+        }
+        let mut speed_notes = self.attrs.speed_note_count;
+        speed_notes += (self.total_hits() - self.attrs.speed_note_count) * 0.1;
+        // * Assume the worst case: all mistakes were on speed notes.
+        let miss = f64::from(hits.misses).min(speed_notes);
+        let meh = f64::from(hits.n50).min(speed_notes - miss);
+        let ok = f64::from(hits.n100).min(speed_notes - miss - meh);
+        let great = (speed_notes - miss - meh - ok).max(0.0);
+        self.deviation(great, ok, meh)
+    }
+
+    fn deviation(&self, great: f64, ok: f64, meh: f64) -> Option<f64> {
+        if great + ok + meh <= 0.0 {
+            return None;
+        }
+        let n = (great + ok).max(1.0);
+        let p = great / n;
+        const Z: f64 = 2.32634787404;
+        let p_lower = ((n * p + Z * Z / 2.0) / (n + Z * Z) - Z / (n + Z * Z) * (n * p * (1.0 - p) + Z * Z / 4.0).sqrt()).min(p);
+        let (great_window, ok_window, meh_window) = (self.attrs.great_window, self.attrs.ok_window, self.attrs.meh_window);
+        let mut deviation;
+        if p_lower > 0.01 {
+            deviation = great_window / (2.0_f64.sqrt() * erf_inv(p_lower));
+            let tail = (2.0 / PI).sqrt() * ok_window * (-0.5 * (ok_window / deviation).powf(2.0)).exp()
+                / (deviation * erf(ok_window / (2.0_f64.sqrt() * deviation)));
+            deviation *= (1.0 - tail).sqrt();
+        } else {
+            deviation = ok_window / 3.0_f64.sqrt();
+        }
+        let meh_variance = (meh_window * meh_window + ok_window * meh_window + ok_window * ok_window) / 3.0;
+        Some((((great + ok) * deviation.powf(2.0) + meh * meh_variance) / (great + ok + meh)).sqrt())
+    }
+
+    fn speed_high_deviation_nerf(&self, deviation: f64) -> f64 {
+        let speed_value = difficulty_to_performance(self.attrs.speed);
+        let cutoff = 100.0 + 220.0 * (22.0 / deviation).powf(6.5);
+        if speed_value <= cutoff {
+            return 1.0;
+        }
+        const SCALE: f64 = 50.0;
+        let mut adjusted = SCALE * (((speed_value - cutoff) / SCALE + 1.0).ln() + cutoff / SCALE);
+        let amount = 1.0 - reverse_lerp(deviation, 22.0, 27.0);
+        adjusted = adjusted * (1.0 - amount) + speed_value * amount;
+        adjusted / speed_value
+    }
+}

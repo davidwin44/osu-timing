@@ -9,7 +9,9 @@ use windows_sys::Win32::System::Memory::{
     MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_EXECUTE, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE, PAGE_EXECUTE_WRITECOPY, PAGE_GUARD,
     PAGE_NOACCESS, VirtualQueryEx,
 };
-use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ};
+use windows_sys::Win32::System::Threading::{
+    GetExitCodeProcess, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ, QueryFullProcessImageNameW,
+};
 
 use crate::live::Memory;
 
@@ -52,6 +54,14 @@ impl Process {
     pub fn open(id: u32) -> Option<Self> {
         let handle = unsafe { OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_LIMITED_INFORMATION, 0, id) };
         (!handle.is_null()).then_some(Self { handle })
+    }
+
+    /// The full path of the process's executable.
+    pub fn executable(&self) -> Option<std::path::PathBuf> {
+        let mut buffer = [0_u16; 1024];
+        let mut length = buffer.len() as u32;
+        let ok = unsafe { QueryFullProcessImageNameW(self.handle, PROCESS_NAME_WIN32, buffer.as_mut_ptr(), &mut length) };
+        (ok != 0).then(|| std::path::PathBuf::from(String::from_utf16_lossy(&buffer[..length as usize])))
     }
 
     pub fn running(&self) -> bool {

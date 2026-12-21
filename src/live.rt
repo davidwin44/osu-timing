@@ -10,6 +10,8 @@
 //! and the Windows app share it.
 
 use crate::json::Object;
+use crate::pp::Tracker;
+use crate::ppperf::Hits;
 
 /// Read access to another process's memory.
 pub trait Memory {
@@ -305,7 +307,7 @@ pub fn stats(errors: &[f64]) -> Option<Stats> {
 
 /// The dashboard message: the game state, the selected or played map, and
 /// the current or just-finished play. `recent` limits the errors sent.
-pub fn dashboard_json(status: i32, play_time: i32, map: Option<&Beatmap>, play: Option<&Play>, recent: usize) -> String {
+pub fn dashboard_json(status: i32, play_time: i32, map: Option<&Beatmap>, play: Option<&Play>, recent: usize, pp: Option<&str>) -> String {
     let state = match status {
         STATUS_PLAYING => "playing",
         STATUS_RESULTS => "results",
@@ -322,7 +324,7 @@ pub fn dashboard_json(status: i32, play_time: i32, map: Option<&Beatmap>, play: 
         Some(play) => object.raw("play", &play_json(play, map.map(|map| map.od).unwrap_or(5.0), recent)),
         None => object.raw("play", "null"),
     };
-    object.finish()
+    object.raw("pp", pp.unwrap_or("null")).finish()
 }
 
 fn play_json(play: &Play, od: f32, recent: usize) -> String {
@@ -362,6 +364,13 @@ pub struct Session {
     /// The beatmap the kept play belongs to, for the results screen.
     play_map: Option<Beatmap>,
     last: String,
+    pp: Tracker,
+    /// Counts plays, so a retry of the same map starts a new pp graph.
+    generation: u32,
+    /// The map, mods and play the pp tracker was last started for.
+    pp_started: Option<(String, u32, u32)>,
+    /// A map whose `.osu` text the platform should look up.
+    wanted: Option<String>,
 }
 
 impl Session {
@@ -390,6 +399,9 @@ impl Session {
                 if self.play.as_ref().is_some_and(|previous| play.errors.len() < previous.errors.len()) {
                     self.play = None;
                 }
+                if self.play.is_none() {
+                    self.generation += 1;
+                }
                 if snapshot.beatmap.is_some() {
                     self.play_map = snapshot.beatmap.take();
                 }
@@ -401,8 +413,55 @@ impl Session {
                 self.play_map = None;
             }
         }
+        self.track_pp(&snapshot);
         let json = self.json(&snapshot);
         self.publish(json)
+    }
+
+    /// The map MD5 the platform should find the `.osu` file for, if any.
+    pub fn wanted_map(&self) -> Option<String> {
+        self.wanted.clone()
+    }
+
+    /// Supplies the `.osu` text for `wanted_map`, or `None` if it was not found.
+    pub fn provide_map(&mut self, md5: &str, text: Option<&str>) {
+        self.pp.provide(md5, text);
+        self.pp_started = None;
+        self.wanted = None;
+    }
+
+    fn track_pp(&mut self, snapshot: &Snapshot) {
+        let md5 = match &self.play {
+            Some(_) => self.play_map.as_ref().or(snapshot.beatmap.as_ref()),
+            None => snapshot.beatmap.as_ref(),
+        }
+        .map(|map| map.md5.clone());
+        let Some(md5) = md5 else { return };
+        if self.pp.wants(&md5) {
+            self.wanted = Some(md5);
+            return;
+        }
+        if self.pp.md5() != md5 {
+            return;
+        }
+        let (mods, generation) = match &self.play {
+            Some(play) => (play.mods, self.generation),
+            // Outside a play, show the selected map without mods.
+            None if snapshot.status == STATUS_RESULTS => return,
+            None => (0, 0),
+        };
+        let key = (md5, mods, generation);
+        if self.pp_started.as_ref() != Some(&key) {
+            self.pp.start(mods);
+            self.pp_started = Some(key);
+        }
+        if let Some(play) = &self.play {
+            if snapshot.status == STATUS_PLAYING {
+                let [n300, n100, n50, misses] = play.counts;
+                let hits = Hits { n300: u32::from(n300), n100: u32::from(n100), n50: u32::from(n50), misses: u32::from(misses) };
+                self.pp.update(snapshot.play_time, hits, u32::from(play.combo), u32::from(play.max_combo));
+            }
+        }
     }
 
     fn json(&self, snapshot: &Snapshot) -> String {
@@ -412,7 +471,8 @@ impl Session {
             Some(_) => self.play_map.as_ref().or(snapshot.beatmap.as_ref()),
             None => snapshot.beatmap.as_ref(),
         };
-        dashboard_json(snapshot.status, time, map, self.play.as_ref(), RECENT)
+        let pp = map.filter(|map| map.md5 == self.pp.md5()).map(|_| self.pp.json());
+        dashboard_json(snapshot.status, time, map, self.play.as_ref(), RECENT, pp.as_deref())
     }
 
     fn publish(&mut self, json: String) -> Option<String> {

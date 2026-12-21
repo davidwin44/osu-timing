@@ -1,0 +1,365 @@
+//! The parts of an `.osu` file that difficulty and pp depend on.
+//!
+//! Ported from rosu-pp's beatmap decoder (MIT License, Copyright (c) 2021
+//! Max; see licenses/rosu-pp.txt), which follows osu!lazer's legacy decoder.
+
+use crate::curve::{ControlPoint, Pos, Spline};
+
+const MAX_COORDINATE: f64 = 131_072.0;
+
+pub struct TimingPoint {
+    pub time: f64,
+    pub beat_len: f64,
+}
+
+#[derive(Clone)]
+pub struct DifficultyPoint {
+    pub time: f64,
+    pub slider_velocity: f64,
+    pub generate_ticks: bool,
+}
+
+impl DifficultyPoint {
+    fn new(time: f64, beat_len: f64, speed_multiplier: f64) -> Self {
+        Self { time, slider_velocity: speed_multiplier.clamp(0.1, 10.0), generate_ticks: !beat_len.is_nan() }
+    }
+    fn is_redundant(&self, existing: &DifficultyPoint) -> bool {
+        self.generate_ticks == existing.generate_ticks && (self.slider_velocity - existing.slider_velocity).abs() <= f64::EPSILON
+    }
+    fn default_point() -> Self {
+        Self { time: 0.0, slider_velocity: 1.0, generate_ticks: true }
+    }
+}
+
+pub enum Kind {
+    Circle,
+    Slider { points: Vec<ControlPoint>, expected_dist: Option<f64>, repeats: usize },
+    Spinner { duration: f64 },
+}
+
+pub struct HitObject {
+    pub pos: Pos,
+    pub start_time: f64,
+    pub kind: Kind,
+}
+
+pub struct Map {
+    pub version: i32,
+    pub stack_leniency: f32,
+    pub cs: f32,
+    pub ar: f32,
+    pub od: f32,
+    pub hp: f32,
+    pub slider_multiplier: f64,
+    pub slider_tick_rate: f64,
+    pub timing_points: Vec<TimingPoint>,
+    pub difficulty_points: Vec<DifficultyPoint>,
+    pub objects: Vec<HitObject>,
+}
+
+impl Map {
+    pub fn timing_beat_len(&self, time: f64) -> f64 {
+        if self.timing_points.is_empty() {
+            return 60_000.0 / 60.0;
+        }
+        let index = match self.timing_points.binary_search_by(|point| point.time.total_cmp(&time)) {
+            Ok(index) => index,
+            Err(index) => index.saturating_sub(1),
+        };
+        self.timing_points[index].beat_len
+    }
+
+    pub fn difficulty_point_at(&self, time: f64) -> Option<&DifficultyPoint> {
+        difficulty_point_at(&self.difficulty_points, time)
+    }
+}
+
+fn difficulty_point_at(points: &[DifficultyPoint], time: f64) -> Option<&DifficultyPoint> {
+    match points.binary_search_by(|point| point.time.total_cmp(&time)) {
+        Ok(index) => Some(&points[index]),
+        Err(index) => index.checked_sub(1).map(|index| &points[index]),
+    }
+}
+
+/// Control points at one time wait here: a timing change never replaces an
+/// inherited point given at the same time, while later inherited points do.
+#[derive(Default)]
+struct Pending {
+    time: f64,
+    timing: Option<f64>,
+    difficulty: Option<DifficultyPoint>,
+}
+
+pub fn parse(text: &str) -> Result<Map, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first = text.lines().next().unwrap_or("");
+    let version = first.trim().strip_prefix("osu file format v").and_then(|v| v.trim().parse::<i32>().ok())
+        .ok_or("Select a valid .osu beatmap file.")?;
+
+    let mut map = Map {
+        version,
+        stack_leniency: 0.7,
+        cs: 5.0,
+        ar: 5.0,
+        od: 5.0,
+        hp: 5.0,
+        slider_multiplier: 1.4,
+        slider_tick_rate: 1.0,
+        timing_points: Vec::new(),
+        difficulty_points: Vec::new(),
+        objects: Vec::new(),
+    };
+    let mut has_ar = false;
+    let mut mode = 0;
+    let mut section = "";
+    let mut pending = Pending::default();
+
+    for line in text.lines().skip(1) {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            section = line;
+            continue;
+        }
+        match section {
+            "[General]" | "[Difficulty]" => {
+                let Some((key, value)) = line.split_once(':') else { continue };
+                let value = value.trim();
+                let number = || value.parse::<f64>().ok();
+                match key.trim() {
+                    "StackLeniency" => map.stack_leniency = number().unwrap_or(0.7) as f32,
+                    "Mode" => mode = value.parse::<i32>().unwrap_or(0),
+                    "HPDrainRate" => map.hp = number().unwrap_or(5.0) as f32,
+                    "CircleSize" => map.cs = number().unwrap_or(5.0) as f32,
+                    "OverallDifficulty" => {
+                        map.od = number().unwrap_or(5.0) as f32;
+                        if !has_ar {
+                            map.ar = map.od;
+                        }
+                    }
+                    "ApproachRate" => {
+                        map.ar = number().unwrap_or(5.0) as f32;
+                        has_ar = true;
+                    }
+                    "SliderMultiplier" => map.slider_multiplier = number().unwrap_or(1.4),
+                    "SliderTickRate" => map.slider_tick_rate = number().unwrap_or(1.0),
+                    _ => (),
+                }
+            }
+            "[TimingPoints]" => parse_timing_point(&mut map, &mut pending, line),
+            "[HitObjects]" => {
+                if let Some(object) = parse_hit_object(line)? {
+                    map.objects.push(object);
+                }
+            }
+            _ => (),
+        }
+    }
+    flush(&mut map, &mut pending);
+
+    if mode != 0 {
+        return Err("The beatmap must be an osu!standard difficulty.".into());
+    }
+    map.hp = map.hp.clamp(0.0, 10.0);
+    map.cs = map.cs.clamp(0.0, 10.0);
+    map.od = map.od.clamp(0.0, 10.0);
+    map.ar = map.ar.clamp(0.0, 10.0);
+    map.slider_multiplier = map.slider_multiplier.clamp(0.4, 3.6);
+    map.slider_tick_rate = map.slider_tick_rate.clamp(0.5, 8.0);
+    // A stable sort keeps simultaneous objects in file order.
+    map.objects.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+    Ok(map)
+}
+
+fn parse_timing_point(map: &mut Map, pending: &mut Pending, line: &str) {
+    let mut fields = line.split(',');
+    let (Some(time), Some(beat_len)) = (fields.next(), fields.next()) else { return };
+    let (Ok(time), Ok(beat_len)) = (time.trim().parse::<f64>(), beat_len.trim().parse::<f64>()) else { return };
+    let speed_multiplier = if beat_len < 0.0 { 100.0 / -beat_len } else { 1.0 };
+    let timing_change = fields.nth(4).map_or(true, |field| field.trim().starts_with('1'));
+
+    if (time - pending.time).abs() >= f64::EPSILON {
+        flush(map, pending);
+    }
+    pending.time = time;
+    if timing_change && !beat_len.is_nan() && pending.timing.is_none() {
+        pending.timing = Some(beat_len);
+    }
+    let point = DifficultyPoint::new(time, beat_len, speed_multiplier);
+    if !timing_change || pending.difficulty.is_none() {
+        pending.difficulty = Some(point);
+    }
+}
+
+fn flush(map: &mut Map, pending: &mut Pending) {
+    if let Some(beat_len) = pending.timing.take() {
+        let point = TimingPoint { time: pending.time, beat_len };
+        match map.timing_points.binary_search_by(|probe| probe.time.total_cmp(&point.time)) {
+            Ok(index) => map.timing_points[index] = point,
+            Err(index) => map.timing_points.insert(index, point),
+        }
+    }
+    if let Some(point) = pending.difficulty.take() {
+        let redundant = match difficulty_point_at(&map.difficulty_points, point.time) {
+            Some(existing) => point.is_redundant(existing),
+            None => point.is_redundant(&DifficultyPoint::default_point()),
+        };
+        if !redundant {
+            match map.difficulty_points.binary_search_by(|probe| probe.time.total_cmp(&point.time)) {
+                Ok(index) => map.difficulty_points[index] = point,
+                Err(index) => map.difficulty_points.insert(index, point),
+            }
+        }
+    }
+}
+
+fn coordinate(text: &str) -> Result<f32, String> {
+    let value = text.trim().parse::<f64>().map_err(|_| "Invalid number in beatmap.")?;
+    if !value.is_finite() || value.abs() > MAX_COORDINATE {
+        return Err("Invalid number in beatmap.".into());
+    }
+    Ok(value as i32 as f32)
+}
+
+fn parse_hit_object(line: &str) -> Result<Option<HitObject>, String> {
+    let fields: Vec<&str> = line.split(',').collect();
+    if fields.len() < 5 {
+        return Err("The beatmap has an incomplete hit object.".into());
+    }
+    let pos = Pos::new(coordinate(fields[0])?, coordinate(fields[1])?);
+    let start_time = fields[2].trim().parse::<f64>().map_err(|_| "Invalid beatmap timestamp.")?;
+    let flags = fields[3].trim().parse::<u32>().map_err(|_| "Invalid beatmap object type.")?;
+
+    let kind = if flags & 1 != 0 {
+        Kind::Circle
+    } else if flags & 2 != 0 {
+        if fields.len() < 7 {
+            return Err("The beatmap has an incomplete slider.".into());
+        }
+        let slides = fields[6].trim().parse::<i32>().map_err(|_| "Invalid slider repeat count.")?;
+        if slides > 9000 {
+            return Err("Invalid slider repeat count.".into());
+        }
+        let expected_dist = match fields.get(7) {
+            Some(length) => {
+                let length = length.trim().parse::<f64>().map_err(|_| "Invalid slider length.")?;
+                if !length.is_finite() || length.abs() > MAX_COORDINATE {
+                    return Err("Invalid slider length.".into());
+                }
+                let length = length.max(0.0);
+                if length.abs() >= f64::EPSILON { Some(length) } else { None }
+            }
+            None => None,
+        };
+        Kind::Slider { points: slider_points(fields[5], pos)?, expected_dist, repeats: (slides - 1).max(0) as usize }
+    } else if flags & 8 != 0 {
+        let end = fields.get(5).ok_or("The beatmap has an incomplete spinner.")?;
+        let end = end.trim().parse::<f64>().map_err(|_| "Invalid spinner end time.")?;
+        Kind::Spinner { duration: (end - start_time).max(0.0) }
+    } else if flags & 128 != 0 {
+        // Hold notes only appear in osu!mania.
+        Kind::Spinner { duration: 0.0 }
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(HitObject { pos, start_time, kind }))
+}
+
+fn spline(text: &str) -> Spline {
+    match text.chars().next() {
+        Some('B') => Spline::Bezier,
+        Some('L') => Spline::Linear,
+        Some('P') => Spline::Perfect,
+        _ => Spline::Catmull,
+    }
+}
+
+/// Splits `type|x:y|...` into control points relative to the slider head.
+fn slider_points(text: &str, offset: Pos) -> Result<Vec<ControlPoint>, String> {
+    let parts: Vec<&str> = text.split('|').collect();
+    let mut result = Vec::new();
+    let mut start = 0;
+    let mut end = 0;
+    let mut first = true;
+    loop {
+        end += 1;
+        if end >= parts.len() {
+            break;
+        }
+        let letter = parts[end].chars().next().ok_or("The beatmap has an invalid slider.")?.is_ascii_alphabetic();
+        if !letter {
+            continue;
+        }
+        convert_points(&parts[start..end], parts.get(end + 1).copied(), first, offset, &mut result)?;
+        start = end;
+        first = false;
+    }
+    if end > start {
+        convert_points(&parts[start..end], None, first, offset, &mut result)?;
+    }
+    Ok(result)
+}
+
+fn read_point(text: &str, offset: Pos) -> Result<ControlPoint, String> {
+    let (x, y) = text.split_once(':').ok_or("The beatmap has an invalid slider point.")?;
+    let y = y.split(':').next().unwrap_or(y);
+    let pos = Pos::new(coordinate(x)?, coordinate(y)?);
+    Ok(ControlPoint { pos: pos.sub(offset), kind: None })
+}
+
+fn convert_points(points: &[&str], end_point: Option<&str>, first: bool, offset: Pos, out: &mut Vec<ControlPoint>) -> Result<(), String> {
+    let mut kind = spline(points.first().ok_or("The beatmap has an invalid slider.")?);
+    let end_len = usize::from(end_point.is_some());
+    let mut vertices = Vec::new();
+    if first {
+        vertices.push(ControlPoint { pos: Pos::default(), kind: None });
+    }
+    for point in &points[1..] {
+        vertices.push(read_point(point, offset)?);
+    }
+    if let Some(end) = end_point {
+        vertices.push(read_point(end, offset)?);
+    }
+    if vertices.is_empty() {
+        return Err("The beatmap has an invalid slider.".into());
+    }
+    if kind == Spline::Perfect {
+        if vertices.len() == 3 {
+            let (p0, p1, p2) = (vertices[0].pos, vertices[1].pos, vertices[2].pos);
+            if (((p1.y - p0.y) * (p2.x - p0.x)) - ((p1.x - p0.x) * (p2.y - p0.y))).abs() <= f32::EPSILON {
+                kind = Spline::Linear;
+            }
+        } else {
+            kind = Spline::Bezier;
+        }
+    }
+    vertices[0].kind = Some(kind);
+
+    // Repeated points split a Bézier path into segments.
+    let mut start = 0;
+    let mut end = 0;
+    loop {
+        end += 1;
+        if end >= vertices.len().saturating_sub(end_len) {
+            break;
+        }
+        if vertices[end].pos != vertices[end - 1].pos {
+            continue;
+        }
+        if kind == Spline::Catmull && end > 1 {
+            continue;
+        }
+        if end == vertices.len() - end_len - 1 {
+            continue;
+        }
+        vertices[end - 1].kind = Some(kind);
+        out.extend_from_slice(&vertices[start..end]);
+        start = end + 1;
+    }
+    if end > start {
+        out.extend_from_slice(&vertices[start..end]);
+    }
+    Ok(())
+}

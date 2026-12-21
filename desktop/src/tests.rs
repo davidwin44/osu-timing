@@ -261,3 +261,40 @@ fn live_session_sends_changes_and_resets_on_retry() {
     let results = session.poll(&mut game).unwrap();
     assert!(results.contains("\"state\":\"results\"") && results.contains("\"hits\":1"), "the play stays on the results screen");
 }
+
+#[test]
+fn pp_tracker_explains_drops() {
+    use crate::pp::Tracker;
+    use crate::ppperf::Hits;
+
+    let map = std::str::from_utf8(REAL_MAP).unwrap();
+    let mut tracker = Tracker::default();
+    assert!(tracker.wants("abc"));
+    tracker.provide("abc", Some(map));
+    assert!(!tracker.wants("abc"));
+    tracker.start(0);
+    let hit = |n300, n100, misses| Hits { n300, n100, n50: 0, misses };
+
+    assert!(tracker.update(1000, hit(20, 0, 0), 40, 40));
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    assert!(tracker.update(2000, hit(30, 0, 0), 60, 60));
+    let clean = tracker.json();
+    assert!(clean.contains("\"drops\":[]"), "{clean}");
+
+    // A miss always recalculates and is explained as a miss.
+    assert!(tracker.update(2100, hit(30, 0, 1), 0, 60));
+    let after_miss = tracker.json();
+    assert!(after_miss.contains("\"reason\":\"Miss\"") && after_miss.contains("60× combo"), "{after_miss}");
+
+    // Losing combo without a miss is a slider break.
+    tracker.update(3000, hit(36, 0, 1), 12, 60);
+    tracker.update(3100, hit(36, 0, 1), 0, 60);
+    let json = tracker.json();
+    assert!(json.contains("\"stars\":") && json.contains("\"fc\":") && json.contains("\"graph\":[["), "{json}");
+
+    // A map that cannot be found is reported once instead of retried.
+    let mut missing = Tracker::default();
+    missing.provide("def", None);
+    assert!(!missing.wants("def"));
+    assert!(missing.json().contains("\"found\":false"));
+}

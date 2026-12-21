@@ -1,0 +1,175 @@
+//! Finds the exact `.osu` difficulty a replay was played on.
+
+use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
+
+use crate::md5;
+use crate::osudb::{self, Entry};
+
+const MAP_LIMIT: usize = 8 * 1024 * 1024;
+const DATABASE_LIMIT: usize = 1024 * 1024 * 1024;
+const MAP_HEADER: &[u8] = b"osu file format v";
+
+pub struct Found {
+    pub path: PathBuf,
+    pub text: String,
+    /// The difficulty's local and online offsets, when osu!.db lists them.
+    pub offsets: Option<(i16, i16)>,
+}
+
+/// One osu!stable installation, with its beatmap index kept between lookups.
+pub struct Library {
+    pub root: PathBuf,
+    index: Option<(Option<SystemTime>, HashMap<String, Entry>)>,
+}
+
+impl Library {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root, index: None }
+    }
+
+    pub fn songs(&self) -> PathBuf {
+        songs_folder(&self.root)
+    }
+
+    pub fn find(&mut self, hash: &str, canceled: &AtomicBool) -> Option<Found> {
+        let songs = self.songs();
+        if let Some(entry) = self.lookup(hash) {
+            let path = songs.join(&entry.folder).join(&entry.file);
+            let offsets = (entry.local_offset, entry.online_offset);
+            if let Ok(Some(text)) = read_matching(&path, hash) {
+                return Some(Found { path, text, offsets: Some(offsets) });
+            }
+        }
+        // osu!.db can lag behind newly imported or edited maps.
+        search_songs(&songs, hash, canceled)
+    }
+
+    /// The local and online offsets osu!.db lists for a difficulty.
+    pub fn offsets(&mut self, hash: &str) -> Option<(i16, i16)> {
+        self.lookup(hash).map(|entry| (entry.local_offset, entry.online_offset))
+    }
+
+    fn lookup(&mut self, hash: &str) -> Option<&Entry> {
+        let path = self.root.join("osu!.db");
+        let modified = fs::metadata(&path).ok()?.modified().ok();
+        let stale = match &self.index {
+            Some((stamp, _)) => *stamp != modified,
+            None => true,
+        };
+        if stale {
+            let entries = read_limited(&path, DATABASE_LIMIT).ok()
+                .and_then(|bytes| osudb::parse(&bytes).ok())
+                .unwrap_or_default();
+            self.index = Some((modified, entries));
+        }
+        self.index.as_ref().and_then(|(_, entries)| entries.get(hash))
+    }
+}
+
+/// Accepts an osu!stable folder, or its `Songs`, `Data` or `Data/r` subfolder.
+pub fn data_root(chosen: &Path) -> Option<PathBuf> {
+    let mut candidates = vec![chosen.to_path_buf()];
+    let mut current = chosen;
+    for _ in 0..2 {
+        match current.parent() {
+            Some(parent) => {
+                candidates.push(parent.to_path_buf());
+                current = parent;
+            }
+            None => break,
+        }
+    }
+    candidates.into_iter().find(|root| {
+        root.join("osu!.db").is_file() || root.join("Data").join("r").is_dir() || root.join("osu!.exe").is_file()
+    })
+}
+
+/// The beatmap folder, which players can move with `BeatmapDirectory`.
+pub fn songs_folder(root: &Path) -> PathBuf {
+    let fallback = root.join("Songs");
+    let Ok(entries) = fs::read_dir(root) else {
+        return fallback;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let lower = name.to_ascii_lowercase();
+        if !lower.starts_with("osu!.") || !lower.ends_with(".cfg") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(entry.path()) else { continue };
+        for line in text.lines() {
+            let Some((key, value)) = line.split_once('=') else { continue };
+            if key.trim() != "BeatmapDirectory" || value.trim().is_empty() {
+                continue;
+            }
+            let folder = Path::new(value.trim());
+            let folder = if folder.is_absolute() { folder.to_path_buf() } else { root.join(folder) };
+            if folder.is_dir() {
+                return folder;
+            }
+        }
+    }
+    fallback
+}
+
+/// Reads `path` when it is the `.osu` difficulty with this MD5.
+pub fn read_matching(path: &Path, hash: &str) -> Result<Option<String>, String> {
+    let mut file = fs::File::open(path).map_err(|error| format!("Could not open the beatmap. {}", error))?;
+    let mut prefix = [0_u8; 20];
+    if file.read_exact(&mut prefix).is_err() {
+        return Ok(None);
+    }
+    let start = if prefix.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+    if !prefix[start..].starts_with(MAP_HEADER) {
+        return Ok(None);
+    }
+    let mut data = prefix.to_vec();
+    file.take(MAP_LIMIT as u64).read_to_end(&mut data).map_err(|error| format!("Could not read the beatmap. {}", error))?;
+    if data.len() > MAP_LIMIT || !md5::hex_digest(&data).eq_ignore_ascii_case(hash) {
+        return Ok(None);
+    }
+    String::from_utf8(data).map(Some).map_err(|_| "The beatmap has invalid text.".into())
+}
+
+fn search_songs(songs: &Path, hash: &str, canceled: &AtomicBool) -> Option<Found> {
+    for set in fs::read_dir(songs).ok()?.flatten() {
+        if canceled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let Ok(kind) = set.file_type() else { continue };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(files) = fs::read_dir(set.path()) else { continue };
+        for file in files.flatten() {
+            let path = file.path();
+            if !has_extension(&path, "osu") {
+                continue;
+            }
+            if let Ok(Some(text)) = read_matching(&path, hash) {
+                return Some(Found { path, text, offsets: None });
+            }
+        }
+    }
+    None
+}
+
+pub fn has_extension(path: &Path, extension: &str) -> bool {
+    path.extension().and_then(|value| value.to_str()).is_some_and(|value| value.eq_ignore_ascii_case(extension))
+}
+
+pub fn read_limited(path: &Path, limit: usize) -> Result<Vec<u8>, String> {
+    let file = fs::File::open(path).map_err(|error| format!("Could not open {}. {}", path.display(), error))?;
+    let mut data = Vec::new();
+    file.take(limit as u64 + 1).read_to_end(&mut data).map_err(|error| format!("Could not read {}. {}", path.display(), error))?;
+    if data.len() > limit {
+        return Err(format!("{} exceeds the size limit.", path.display()));
+    }
+    Ok(data)
+}

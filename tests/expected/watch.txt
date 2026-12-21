@@ -1,0 +1,2 @@
+watching INSTALL/Data/r
+replay TICKS INSTALL/Data/r/new.osr

@@ -1,0 +1,10 @@
+
+Akekure Nikki [Easy]
+Matched circles  45/45  |  1.50x playback
+
+Tap timing       +0.7 ms median (centered)
+                 42% early  |  15% within 3 ms  |  42% late
+
+Calibration uses normal-speed plays.
+
+Use the desktop app to combine at least 3 songs into a universal offset.

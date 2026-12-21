@@ -1,0 +1,289 @@
+//! Queues a stable universal-offset change against the configuration used by the plays.
+
+use std::path::{Path, PathBuf};
+
+use crate::calibration::{self, Advice};
+use crate::history::{self, History};
+use crate::library::read_limited;
+use crate::replay;
+use crate::storage::{self, Loaded};
+
+const FILE: &str = "auto-apply.txt";
+const HEADER: &str = "osu-timing auto-apply 1";
+const LIMIT: usize = 1024 * 1024;
+const MAX_AGE: u64 = 24 * 60 * 60 * replay::TICKS_PER_SECOND;
+
+struct Batch {
+    root: PathBuf,
+    player: String,
+    audio_device: String,
+    from: i32,
+    target: Option<i32>,
+    updated: u64,
+    history: History,
+}
+
+impl Batch {
+    fn parse(text: &str) -> Option<Self> {
+        let (fields, history) = text.split_once("\n\n")?;
+        let mut fields = fields.lines();
+        if fields.next()? != HEADER {
+            return None;
+        }
+        let root = PathBuf::from(fields.next()?.strip_prefix("root=")?);
+        let player = fields.next()?.strip_prefix("player=")?.to_string();
+        let audio_device = fields.next()?.strip_prefix("device=")?.to_string();
+        let from: i32 = fields.next()?.strip_prefix("from=")?.parse().ok()?;
+        let target = match fields.next()?.strip_prefix("target=")? {
+            "" => None,
+            value => Some(value.parse::<i32>().ok()?),
+        };
+        let updated = fields.next()?.strip_prefix("updated=")?.parse().ok()?;
+        if !root.is_absolute() || player.is_empty() || !(-500..=500).contains(&from)
+            || target.is_some_and(|value| !(-500..=500).contains(&value) || value.abs_diff(from) > 15 || value == from)
+        {
+            return None;
+        }
+        let history = History::parse(history)?;
+        if let Some(target) = target {
+            if !matches!(calibration::recommend(&history.medians(&player), Some(from)), Advice::Adjust { target: Some(value), .. } if value == target) {
+                return None;
+            }
+        }
+        Some(Batch { root, player, audio_device, from, target, updated, history })
+    }
+
+    fn text(&self) -> String {
+        let target = self.target.map(|target| target.to_string()).unwrap_or_default();
+        format!("{}\nroot={}\nplayer={}\ndevice={}\nfrom={}\ntarget={}\nupdated={}\n\n{}",
+            HEADER, self.root.display(), self.player, self.audio_device, self.from, target, self.updated, self.history.to_text())
+    }
+
+    fn expired(&self) -> bool {
+        self.updated == 0 || replay::now_ticks().saturating_sub(self.updated) > MAX_AGE
+    }
+}
+
+#[derive(Default)]
+pub struct AutoApply {
+    batch: Option<Batch>,
+    notice: Option<String>,
+}
+
+pub struct Applied {
+    pub player: String,
+}
+
+pub enum WriteResult {
+    Written,
+    Retry,
+}
+
+impl AutoApply {
+    pub fn load() -> Self {
+        match storage::load(FILE) {
+            Loaded::Text(text) if !text.is_empty() => match Batch::parse(&text) {
+                Some(batch) if !batch.expired() => Self { batch: Some(batch), notice: None },
+                Some(_) => Self::default(),
+                None => Self { batch: None, notice: Some(storage::set_aside(FILE)) },
+            },
+            Loaded::Failed(notice) => Self { batch: None, notice: Some(notice) },
+            _ => Self::default(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.batch = None;
+        self.notice = None;
+        self.save();
+    }
+
+    pub fn pending(&self) -> bool {
+        self.batch.as_ref().is_some_and(|batch| batch.target.is_some())
+    }
+
+    pub fn status(&self) -> String {
+        if let Some(notice) = &self.notice {
+            return notice.clone();
+        }
+        let Some(batch) = &self.batch else {
+            return String::from("Auto-apply starts with qualifying plays detected in osu!stable.");
+        };
+        match batch.target {
+            Some(target) => format!("{:+} ms queued. Leave osu! Timing open and close osu!stable to apply it.", target),
+            None => match calibration::recommend(&batch.history.medians(&batch.player), Some(batch.from)) {
+                Advice::Collecting => format!("Auto-apply has {} of {} qualifying songs.", batch.history.medians(&batch.player).len(), calibration::MIN_SONGS),
+                Advice::Centered => String::from("The detected plays are centered. Your universal offset is already close."),
+                Advice::Mixed => String::from("The detected songs disagree. Auto-apply is waiting for a consistent bias."),
+                Advice::Adjust { .. } => String::from("The recommended offset is outside the supported range."),
+            },
+        }
+    }
+
+    pub fn observe(&mut self, root: &Path, player: &str, watch_player: &str, song: &str, ticks: u64, median: f64) {
+        let config = match config_path(root).and_then(|path| Config::read(&path)) {
+            Ok(config) => config,
+            Err(error) => { self.notice = Some(error); return; }
+        };
+        let player = history::key(player);
+        let configured = history::key(&config.player);
+        let watched = history::key(watch_player);
+        if configured.is_empty() && watched.is_empty() {
+            self.notice = Some("Set your osu! username in Watch settings to enable automatic changes for these plays.".into());
+            return;
+        }
+        if player.is_empty() || (!configured.is_empty() && configured != player) || (!watched.is_empty() && watched != player) {
+            return;
+        }
+
+        let same = self.batch.as_ref().is_some_and(|batch| {
+            !batch.expired() && batch.root == root && batch.player == player
+                && batch.audio_device == config.audio_device && batch.from == config.offset
+        });
+        if !same {
+            self.batch = Some(Batch { root: root.to_path_buf(), player, audio_device: config.audio_device,
+                from: config.offset, target: None, updated: replay::now_ticks(), history: History::default() });
+        }
+        let Some(batch) = &mut self.batch else { return };
+        if !batch.history.record(&batch.player, song, ticks, median) {
+            return;
+        }
+        batch.updated = replay::now_ticks();
+        batch.target = match calibration::recommend(&batch.history.medians(&batch.player), Some(batch.from)) {
+            Advice::Adjust { target: Some(target), .. } if (-500..=500).contains(&target) => Some(target),
+            _ => None,
+        };
+        self.notice = None;
+        self.save();
+    }
+
+    pub fn apply(&mut self, roots: &[PathBuf], write: impl FnOnce(&Path, &[u8], &[u8]) -> Result<WriteResult, String>) -> Option<Applied> {
+        let batch = self.batch.as_ref()?;
+        let target = batch.target?;
+        if batch.expired() || !roots.contains(&batch.root) {
+            self.discard("The queued offset expired or its osu!stable folder changed.");
+            return None;
+        }
+        let path = match config_path(&batch.root) {
+            Ok(path) => path,
+            Err(error) => { self.notice = Some(error); return None; }
+        };
+        let config = match Config::read(&path) {
+            Ok(config) => config,
+            Err(error) => { self.notice = Some(error); return None; }
+        };
+        if config.audio_device != batch.audio_device || (!config.player.is_empty() && history::key(&config.player) != batch.player)
+            || (config.offset != batch.from && config.offset != target)
+        {
+            self.discard("osu!stable's offset, player, or audio device changed. Collect fresh plays for auto-apply.");
+            return None;
+        }
+
+        if config.offset != target {
+            match write(&path, &config.bytes, &config.with_offset(target)) {
+                Ok(WriteResult::Written) => (),
+                Ok(WriteResult::Retry) => return None,
+                Err(error) => { self.notice = Some(error); return None; }
+            }
+        }
+        let applied = Applied { player: batch.player.clone() };
+        self.discard(&format!("osu!stable universal offset is set to {:+} ms for your next launch.", target));
+        Some(applied)
+    }
+
+    fn discard(&mut self, notice: &str) {
+        self.batch = None;
+        self.notice = Some(notice.to_string());
+        self.save();
+    }
+
+    fn save(&mut self) {
+        let text = self.batch.as_ref().map(Batch::text).unwrap_or_default();
+        if let Err(error) = storage::save(FILE, &text) {
+            self.notice = Some(error);
+        }
+    }
+}
+
+fn config_path(root: &Path) -> Result<PathBuf, String> {
+    let user = std::env::var("USERNAME").map_err(|_| "Could not determine the Windows username.")?;
+    if user.is_empty() || user.contains('/') || user.contains('\\') {
+        return Err("Could not determine the osu!stable configuration file.".into());
+    }
+    Ok(root.join(format!("osu!.{}.cfg", user)))
+}
+
+pub struct Config {
+    bytes: Vec<u8>,
+    offset_span: Option<(usize, usize)>,
+    pub offset: i32,
+    player: String,
+    audio_device: String,
+}
+
+impl Config {
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = read_limited(path, LIMIT).map_err(|_| "Could not read the osu!stable settings file for this Windows user.")?;
+        Self::parse(bytes)
+    }
+
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, String> {
+        if bytes.contains(&0) {
+            return Err("The osu!stable settings use an unsupported encoding.".into());
+        }
+        let mut offset_span = None;
+        let mut offset = 0;
+        let mut player = String::new();
+        let mut audio_device = String::new();
+        let mut start = 0;
+        for line in bytes.split(|byte| *byte == b'\n') {
+            let bom = if start == 0 && line.starts_with(&[239, 187, 191]) { 3 } else { 0 };
+            if let Some(equal) = line.iter().position(|byte| *byte == b'=') {
+                if equal >= bom {
+                    let key = trim(&line[bom..equal]);
+                    let value = &line[equal + 1..];
+                    let leading = value.iter().take_while(|byte| byte.is_ascii_whitespace()).count();
+                    let refined = trim(value);
+                    if key.eq_ignore_ascii_case(b"Offset") {
+                        if offset_span.is_some() {
+                            return Err("The osu!stable settings contain more than one Offset entry.".into());
+                        }
+                        offset = std::str::from_utf8(refined).ok().and_then(|text| text.parse::<i32>().ok())
+                            .filter(|value| (-500..=500).contains(value)).ok_or("The saved osu!stable Offset is invalid.")?;
+                        let begin = start + equal + 1 + leading;
+                        offset_span = Some((begin, begin + refined.len()));
+                    } else if key.eq_ignore_ascii_case(b"Username") {
+                        player = String::from_utf8_lossy(refined).into_owned();
+                    } else if key.eq_ignore_ascii_case(b"AudioDevice") {
+                        audio_device = String::from_utf8_lossy(refined).into_owned();
+                    }
+                }
+            }
+            start += line.len() + 1;
+        }
+        Ok(Self { bytes, offset_span, offset, player, audio_device })
+    }
+
+    pub fn with_offset(&self, offset: i32) -> Vec<u8> {
+        let mut output = Vec::new();
+        if let Some((begin, end)) = self.offset_span {
+            output.extend_from_slice(&self.bytes[..begin]);
+            output.extend_from_slice(offset.to_string().as_bytes());
+            output.extend_from_slice(&self.bytes[end..]);
+        } else {
+            let newline = if self.bytes.windows(2).any(|pair| pair == b"\r\n") { "\r\n" } else { "\n" };
+            output.extend_from_slice(&self.bytes);
+            if !output.is_empty() && !output.ends_with(b"\n") {
+                output.extend_from_slice(newline.as_bytes());
+            }
+            output.extend_from_slice(format!("Offset = {}{}", offset, newline).as_bytes());
+        }
+        output
+    }
+}
+
+fn trim(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first().is_some_and(|byte| byte.is_ascii_whitespace()) { bytes = &bytes[1..]; }
+    while bytes.last().is_some_and(|byte| byte.is_ascii_whitespace()) { bytes = &bytes[..bytes.len() - 1]; }
+    bytes
+}

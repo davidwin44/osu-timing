@@ -1,0 +1,10 @@
+
+Timing check [Test]
+Matched circles  10/60  |  1.00x playback
+
+Tap timing       +12.0 ms median (late)
+                 0% early  |  0% within 3 ms  |  100% late
+
+The replay had too few confidently matched circles for calibration.
+
+Use the desktop app to combine at least 3 songs into a universal offset.

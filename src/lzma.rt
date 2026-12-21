@@ -1,0 +1,329 @@
+//! Decoder for the LZMA "alone" format that osu!stable uses for replay frames.
+//! It follows the reference decoder in the LZMA SDK specification. The whole
+//! output stays in memory, so it doubles as the dictionary.
+
+const PROB_INIT: u16 = 1024;
+const TOP: u32 = 1 << 24;
+const STATES: usize = 12;
+const POS_STATES_MAX: usize = 16;
+const END_POS_MODEL_INDEX: u32 = 14;
+const FULL_DISTANCES: usize = 128;
+const ALIGN_BITS: u32 = 4;
+const MATCH_MIN_LEN: usize = 2;
+
+pub fn decompress(data: &[u8], limit: usize) -> Result<Vec<u8>, String> {
+    if data.len() < 13 {
+        return Err("The compressed replay data is incomplete.".into());
+    }
+    let mut properties = data[0] as u32;
+    if properties >= 9 * 5 * 5 {
+        return Err("The compressed replay data is invalid.".into());
+    }
+    let lc = properties % 9;
+    properties /= 9;
+    let lp = properties % 5;
+    let pb = properties / 5;
+    if lc + lp > 8 {
+        return Err("The compressed replay data uses unsupported settings.".into());
+    }
+    let mut size_bytes = [0_u8; 8];
+    size_bytes.copy_from_slice(&data[5..13]);
+    let declared = u64::from_le_bytes(size_bytes);
+    let known_size = if declared == u64::MAX {
+        None
+    } else if declared > limit as u64 {
+        return Err("Decoded replay data exceeds the size limit.".into());
+    } else {
+        Some(declared as usize)
+    };
+
+    let mut decoder = Decoder {
+        range: RangeDecoder::new(&data[13..])?,
+        literals: vec![PROB_INIT; 0x300 << (lc + lp)],
+        lc,
+        lp,
+        pb,
+        is_match: [PROB_INIT; STATES * POS_STATES_MAX],
+        is_rep: [PROB_INIT; STATES],
+        is_rep_g0: [PROB_INIT; STATES],
+        is_rep_g1: [PROB_INIT; STATES],
+        is_rep_g2: [PROB_INIT; STATES],
+        is_rep0_long: [PROB_INIT; STATES * POS_STATES_MAX],
+        pos_slot: [[PROB_INIT; 64]; 4],
+        pos_decoders: [PROB_INIT; 1 + FULL_DISTANCES - END_POS_MODEL_INDEX as usize],
+        align: [PROB_INIT; 1 << ALIGN_BITS],
+        length: LengthDecoder::new(),
+        rep_length: LengthDecoder::new(),
+    };
+    decoder.run(known_size, limit)
+}
+
+struct RangeDecoder<'a> {
+    data: &'a [u8],
+    position: usize,
+    range: u32,
+    code: u32,
+}
+
+impl<'a> RangeDecoder<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, String> {
+        if data.len() < 5 || data[0] != 0 {
+            return Err("The compressed replay data is invalid.".into());
+        }
+        let code = u32::from_be_bytes([data[1], data[2], data[3], data[4]]);
+        if code == u32::MAX {
+            return Err("The compressed replay data is invalid.".into());
+        }
+        Ok(Self { data, position: 5, range: u32::MAX, code })
+    }
+
+    fn next_byte(&mut self) -> Result<u32, String> {
+        let Some(byte) = self.data.get(self.position) else {
+            return Err("The compressed replay data is incomplete.".into());
+        };
+        self.position += 1;
+        Ok(*byte as u32)
+    }
+
+    fn normalize(&mut self) -> Result<(), String> {
+        if self.range < TOP {
+            self.range <<= 8;
+            self.code = (self.code << 8) | self.next_byte()?;
+        }
+        Ok(())
+    }
+
+    fn bit(&mut self, probability: &mut u16) -> Result<usize, String> {
+        let bound = (self.range >> 11) * (*probability as u32);
+        let bit = if self.code < bound {
+            *probability += (2048 - *probability) >> 5;
+            self.range = bound;
+            0
+        } else {
+            *probability -= *probability >> 5;
+            self.code -= bound;
+            self.range -= bound;
+            1
+        };
+        self.normalize()?;
+        Ok(bit)
+    }
+
+    fn direct_bits(&mut self, count: u32) -> Result<u32, String> {
+        let mut result = 0_u32;
+        for _ in 0..count {
+            self.range >>= 1;
+            self.code = self.code.wrapping_sub(self.range);
+            let mask = 0_u32.wrapping_sub(self.code >> 31);
+            self.code = self.code.wrapping_add(self.range & mask);
+            if self.code == self.range {
+                return Err("The compressed replay data is invalid.".into());
+            }
+            self.normalize()?;
+            result = (result << 1).wrapping_add(mask.wrapping_add(1));
+        }
+        Ok(result)
+    }
+
+    fn tree(&mut self, probabilities: &mut [u16], bits: u32) -> Result<usize, String> {
+        let mut index = 1_usize;
+        for _ in 0..bits {
+            index = (index << 1) + self.bit(&mut probabilities[index])?;
+        }
+        Ok(index - (1 << bits))
+    }
+
+    fn reverse_tree(&mut self, probabilities: &mut [u16], base: usize, bits: u32) -> Result<u32, String> {
+        let mut index = 1_usize;
+        let mut symbol = 0_u32;
+        for shift in 0..bits {
+            let bit = self.bit(&mut probabilities[base + index])?;
+            index = (index << 1) + bit;
+            symbol |= (bit as u32) << shift;
+        }
+        Ok(symbol)
+    }
+}
+
+struct LengthDecoder {
+    choice: u16,
+    choice2: u16,
+    low: [[u16; 8]; POS_STATES_MAX],
+    middle: [[u16; 8]; POS_STATES_MAX],
+    high: [u16; 256],
+}
+
+impl LengthDecoder {
+    fn new() -> Self {
+        Self {
+            choice: PROB_INIT,
+            choice2: PROB_INIT,
+            low: [[PROB_INIT; 8]; POS_STATES_MAX],
+            middle: [[PROB_INIT; 8]; POS_STATES_MAX],
+            high: [PROB_INIT; 256],
+        }
+    }
+
+    fn decode(&mut self, range: &mut RangeDecoder<'_>, pos_state: usize) -> Result<usize, String> {
+        if range.bit(&mut self.choice)? == 0 {
+            return range.tree(&mut self.low[pos_state], 3);
+        }
+        if range.bit(&mut self.choice2)? == 0 {
+            return Ok(8 + range.tree(&mut self.middle[pos_state], 3)?);
+        }
+        Ok(16 + range.tree(&mut self.high, 8)?)
+    }
+}
+
+struct Decoder<'a> {
+    range: RangeDecoder<'a>,
+    literals: Vec<u16>,
+    lc: u32,
+    lp: u32,
+    pb: u32,
+    is_match: [u16; STATES * POS_STATES_MAX],
+    is_rep: [u16; STATES],
+    is_rep_g0: [u16; STATES],
+    is_rep_g1: [u16; STATES],
+    is_rep_g2: [u16; STATES],
+    is_rep0_long: [u16; STATES * POS_STATES_MAX],
+    pos_slot: [[u16; 64]; 4],
+    pos_decoders: [u16; 1 + FULL_DISTANCES - END_POS_MODEL_INDEX as usize],
+    align: [u16; 1 << ALIGN_BITS],
+    length: LengthDecoder,
+    rep_length: LengthDecoder,
+}
+
+impl Decoder<'_> {
+    fn run(&mut self, known_size: Option<usize>, limit: usize) -> Result<Vec<u8>, String> {
+        let mut out: Vec<u8> = Vec::new();
+        let mut state = 0_usize;
+        let mut reps = [0_usize; 4];
+        let pos_mask = (1_usize << self.pb) - 1;
+
+        loop {
+            if known_size == Some(out.len()) {
+                return Ok(out);
+            }
+            let pos_state = out.len() & pos_mask;
+            if self.range.bit(&mut self.is_match[(state << 4) + pos_state])? == 0 {
+                let byte = self.literal(&out, state, reps[0])?;
+                push(&mut out, byte, limit)?;
+                state = if state < 4 { 0 } else if state < 10 { state - 3 } else { state - 6 };
+                continue;
+            }
+
+            let length;
+            if self.range.bit(&mut self.is_rep[state])? != 0 {
+                if out.is_empty() {
+                    return Err("The compressed replay data is invalid.".into());
+                }
+                if self.range.bit(&mut self.is_rep_g0[state])? == 0 {
+                    if self.range.bit(&mut self.is_rep0_long[(state << 4) + pos_state])? == 0 {
+                        state = if state < 7 { 9 } else { 11 };
+                        let byte = out[out.len() - reps[0] - 1];
+                        push(&mut out, byte, limit)?;
+                        continue;
+                    }
+                } else {
+                    let distance;
+                    if self.range.bit(&mut self.is_rep_g1[state])? == 0 {
+                        distance = reps[1];
+                    } else {
+                        if self.range.bit(&mut self.is_rep_g2[state])? == 0 {
+                            distance = reps[2];
+                        } else {
+                            distance = reps[3];
+                            reps[3] = reps[2];
+                        }
+                        reps[2] = reps[1];
+                    }
+                    reps[1] = reps[0];
+                    reps[0] = distance;
+                }
+                length = self.rep_length.decode(&mut self.range, pos_state)?;
+                state = if state < 7 { 8 } else { 11 };
+            } else {
+                reps[3] = reps[2];
+                reps[2] = reps[1];
+                reps[1] = reps[0];
+                length = self.length.decode(&mut self.range, pos_state)?;
+                state = if state < 7 { 7 } else { 10 };
+                let distance = self.distance(length)?;
+                if distance == u32::MAX {
+                    // The end marker. A stream with a declared size must reach it first.
+                    if known_size.is_some() || self.range.code != 0 {
+                        return Err("The compressed replay data is invalid.".into());
+                    }
+                    return Ok(out);
+                }
+                reps[0] = distance as usize;
+                if reps[0] >= out.len() {
+                    return Err("The compressed replay data is invalid.".into());
+                }
+            }
+
+            let total = length + MATCH_MIN_LEN;
+            if let Some(size) = known_size {
+                if out.len() + total > size {
+                    return Err("The compressed replay data is invalid.".into());
+                }
+            }
+            for _ in 0..total {
+                let byte = out[out.len() - reps[0] - 1];
+                push(&mut out, byte, limit)?;
+            }
+        }
+    }
+
+    fn literal(&mut self, out: &[u8], state: usize, rep0: usize) -> Result<u8, String> {
+        let previous = out.last().copied().unwrap_or(0) as usize;
+        let position = out.len() & ((1_usize << self.lp) - 1);
+        let literal_state = (position << self.lc) + (previous >> (8 - self.lc));
+        let base = 0x300 * literal_state;
+        let probabilities = &mut self.literals[base..base + 0x300];
+        let mut symbol = 1_usize;
+        if state >= 7 {
+            let mut match_byte = out[out.len() - rep0 - 1] as usize;
+            while symbol < 0x100 {
+                let match_bit = (match_byte >> 7) & 1;
+                match_byte <<= 1;
+                let bit = self.range.bit(&mut probabilities[((1 + match_bit) << 8) + symbol])?;
+                symbol = (symbol << 1) | bit;
+                if match_bit != bit {
+                    break;
+                }
+            }
+        }
+        while symbol < 0x100 {
+            symbol = (symbol << 1) | self.range.bit(&mut probabilities[symbol])?;
+        }
+        Ok((symbol - 0x100) as u8)
+    }
+
+    fn distance(&mut self, length: usize) -> Result<u32, String> {
+        let length_state = length.min(3);
+        let slot = self.range.tree(&mut self.pos_slot[length_state], 6)? as u32;
+        if slot < 4 {
+            return Ok(slot);
+        }
+        let direct = (slot >> 1) - 1;
+        let mut distance = (2 | (slot & 1)) << direct;
+        if slot < END_POS_MODEL_INDEX {
+            let base = (distance - slot) as usize;
+            distance += self.range.reverse_tree(&mut self.pos_decoders, base, direct)?;
+        } else {
+            distance = distance.wrapping_add(self.range.direct_bits(direct - ALIGN_BITS)? << ALIGN_BITS);
+            distance = distance.wrapping_add(self.range.reverse_tree(&mut self.align, 0, ALIGN_BITS)?);
+        }
+        Ok(distance)
+    }
+}
+
+fn push(out: &mut Vec<u8>, byte: u8, limit: usize) -> Result<(), String> {
+    if out.len() >= limit {
+        return Err("Decoded replay data exceeds the size limit.".into());
+    }
+    out.push(byte);
+    Ok(())
+}

@@ -1,0 +1,412 @@
+//! The operations the desktop interface and the command line share.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+
+use crate::auto_apply::{AutoApply, WriteResult};
+use crate::beatmap;
+use crate::calibration::{self, Advice, MIN_SONGS};
+use crate::history::{self, History};
+use crate::json::Object;
+use crate::library::{self, Found, Library};
+use crate::replay;
+use crate::settings::{self, Settings};
+use crate::timing::{self, Matches, Summary};
+use crate::watch;
+
+pub struct Analysis {
+    pub replay_path: PathBuf,
+    pub title: String,
+    pub artist: String,
+    pub difficulty: String,
+    pub map_path: PathBuf,
+    pub map_hash: String,
+    pub song: String,
+    pub player: String,
+    pub played_at_ticks: u64,
+    pub rate: f64,
+    pub offsets: Option<(i16, i16)>,
+    pub hits: Matches,
+    pub summary: Option<Summary>,
+}
+
+impl Analysis {
+    /// Why this play does not count toward calibration, if it does not.
+    pub fn excluded(&self) -> Option<&'static str> {
+        if self.summary.is_none() {
+            return Some("No unambiguous circle taps were found.");
+        }
+        if !calibration::supports_rate(self.rate) {
+            return Some("Calibration uses normal-speed plays.");
+        }
+        if !calibration::enough_circles(&self.hits) {
+            return Some("The replay had too few confidently matched circles for calibration.");
+        }
+        if let Some((local, online)) = self.offsets {
+            if local != 0 || online != 0 {
+                return Some("This difficulty has a local or online offset, so it does not count toward calibration.");
+            }
+        }
+        None
+    }
+
+    /// Tap errors in real milliseconds.
+    pub fn errors_ms(&self) -> Vec<f64> {
+        self.hits.errors.iter().map(|error| *error as f64 / self.rate).collect()
+    }
+}
+
+/// Analyzes a replay. `libraries` are osu!stable folders to search for the map.
+pub fn analyze(
+    replay_path: &Path,
+    selected_map: Option<&Path>,
+    cached_map: Option<&(String, PathBuf)>,
+    libraries: &mut [Library],
+    canceled: &AtomicBool,
+) -> Result<Analysis, String> {
+    let data = library::read_limited(replay_path, replay::FILE_LIMIT).map_err(|error| format!("Could not open the replay. {}", error))?;
+    let replay = replay::parse(&data)?;
+    let mods = replay.mods()?;
+    let found = find_map(replay_path, selected_map, cached_map, libraries, replay.hash, canceled)?;
+    let map = beatmap::parse(&found.text, &mods)?;
+    let frames = replay.frames()?;
+    let hits = timing::match_circles(&map, &frames)?;
+    let summary = timing::summarize(&hits, mods.rate);
+    let song = match map.set_id {
+        Some(id) => format!("set:{}", id),
+        None if map.title == "Untitled beatmap" => format!("map:{}", replay.hash),
+        None => format!("song:{} - {}", normalized(&map.artist), normalized(&map.title)),
+    };
+    Ok(Analysis {
+        replay_path: replay_path.to_path_buf(),
+        title: map.title,
+        artist: map.artist,
+        difficulty: map.difficulty,
+        map_path: found.path,
+        map_hash: replay.hash.to_ascii_lowercase(),
+        song,
+        player: replay.player.to_string(),
+        played_at_ticks: replay.played_at_ticks,
+        rate: mods.rate,
+        offsets: found.offsets,
+        hits,
+        summary,
+    })
+}
+
+fn normalized(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn find_map(
+    replay_path: &Path,
+    selected: Option<&Path>,
+    cached: Option<&(String, PathBuf)>,
+    libraries: &mut [Library],
+    hash: &str,
+    canceled: &AtomicBool,
+) -> Result<Found, String> {
+    if let Some(path) = selected {
+        if !library::has_extension(path, "osu") {
+            return Err("Choose the exact .osu difficulty you played.".into());
+        }
+        let text = library::read_matching(path, hash)?
+            .ok_or("That file is not the exact difficulty used by this replay.")?;
+        return Ok(Found { path: path.to_path_buf(), text, offsets: offsets_for(libraries, hash) });
+    }
+    if let Some((cached_hash, path)) = cached {
+        if cached_hash.eq_ignore_ascii_case(hash) {
+            if let Ok(Some(text)) = library::read_matching(path, hash) {
+                return Ok(Found { path: path.clone(), text, offsets: offsets_for(libraries, hash) });
+            }
+        }
+    }
+    for library in libraries.iter_mut() {
+        if let Some(found) = library.find(hash, canceled) {
+            return Ok(found);
+        }
+    }
+    // A map saved next to an exported replay.
+    if let Some(folder) = replay_path.parent() {
+        if let Ok(entries) = fs::read_dir(folder) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if library::has_extension(&path, "osu") {
+                    if let Ok(Some(text)) = library::read_matching(&path, hash) {
+                        return Ok(Found { path, text, offsets: offsets_for(libraries, hash) });
+                    }
+                }
+            }
+        }
+    }
+    Err("Matching beatmap not found. Browse for the exact .osu difficulty you played.".into())
+}
+
+fn offsets_for(libraries: &mut [Library], hash: &str) -> Option<(i16, i16)> {
+    libraries.iter_mut().find_map(|library| library.offsets(hash))
+}
+
+/// Possible osu!stable folders for a replay: the configured one, the default
+/// install, and the installation the replay was saved in.
+pub fn library_roots(settings: &Settings, replay_path: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut add = |root: PathBuf| {
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    };
+    if let Some(folder) = &settings.folder {
+        add(folder.clone());
+    }
+    if let Some(folder) = replay_path.and_then(Path::parent).and_then(library::data_root) {
+        add(folder);
+    }
+    if let Some(root) = settings::default_root() {
+        add(root);
+    }
+    roots
+}
+
+pub fn report(analysis: &Analysis) -> String {
+    let mut text = format!("\n{} [{}]\n", analysis.title, analysis.difficulty);
+    let count = analysis.hits.errors.len();
+    text.push_str(&format!("Matched circles  {}/{}  |  {:.2}x playback\n", count, analysis.hits.circles, analysis.rate));
+    let Some(summary) = &analysis.summary else {
+        text.push_str("\nNo unambiguous circle taps were found. Try a map with more spaced-out circles.\n");
+        return text;
+    };
+    let median = summary.median;
+    let direction = if median < -timing::CENTERED_MS { "early" } else if median > timing::CENTERED_MS { "late" } else { "centered" };
+    text.push_str(&format!("\nTap timing       {:+.1} ms median ({})\n", median, direction));
+    text.push_str(&format!(
+        "                 {}% early  |  {}% within 3 ms  |  {}% late\n",
+        summary.early * 100 / count,
+        summary.centered * 100 / count,
+        summary.late * 100 / count
+    ));
+    if let Some(reason) = analysis.excluded() {
+        text.push_str(&format!("\n{}\n", reason));
+    }
+    text
+}
+
+pub fn analysis_json(analysis: &Analysis) -> String {
+    let mut object = Object::new()
+        .boolean("ok", true)
+        .string("replayPath", &analysis.replay_path.display().to_string())
+        .string("title", &analysis.title)
+        .string("artist", &analysis.artist)
+        .string("difficulty", &analysis.difficulty)
+        .string("mapPath", &analysis.map_path.display().to_string())
+        .string("player", &analysis.player)
+        .number("rate", analysis.rate)
+        .integer("circles", analysis.hits.circles as i64)
+        .integer("matched", analysis.hits.errors.len() as i64)
+        .numbers("errors", &analysis.errors_ms())
+        .optional_string("excluded", analysis.excluded());
+    object = match &analysis.summary {
+        Some(summary) => object
+            .number("median", summary.median)
+            .integer("early", summary.early as i64)
+            .integer("centered", summary.centered as i64)
+            .integer("late", summary.late as i64),
+        None => object.raw("median", "null"),
+    };
+    object.finish()
+}
+
+pub fn watch_json(event: &watch::Event) -> String {
+    match event {
+        watch::Event::Status(folders) => {
+            let folders: Vec<String> = folders.iter().map(|folder| folder.display().to_string()).collect();
+            Object::new().string("type", "status").strings("folders", &folders).finish()
+        }
+        watch::Event::Replay { path, ticks } => Object::new()
+            .string("type", "replay")
+            .string("path", &path.display().to_string())
+            .integer("ticks", *ticks as i64)
+            .finish(),
+    }
+}
+
+pub fn error_json(message: &str) -> String {
+    Object::new().boolean("ok", false).string("error", message).finish()
+}
+
+/// State shared by the desktop interface's calls.
+pub struct Backend {
+    pub settings: Settings,
+    history: History,
+    warning: Option<String>,
+    profile: Option<String>,
+    cached_map: Option<(String, PathBuf)>,
+    libraries: Vec<Library>,
+    auto_apply: AutoApply,
+}
+
+impl Backend {
+    pub fn load() -> Self {
+        let (history, history_warning) = History::load();
+        let (settings, settings_warning) = Settings::load();
+        let profile = history.latest();
+        Self {
+            settings,
+            history,
+            warning: history_warning.or(settings_warning),
+            profile,
+            cached_map: None,
+            libraries: Vec::new(),
+            auto_apply: AutoApply::load(),
+        }
+    }
+
+    /// Analyzes a replay, records it for calibration when it qualifies, and
+    /// returns `{analysis, calibration}`.
+    pub fn analyze(&mut self, replay_path: &Path, map: Option<&Path>, offset: Option<i32>, canceled: &AtomicBool) -> String {
+        self.analyze_inner(replay_path, map, offset, canceled, None)
+    }
+
+    pub fn analyze_detected(&mut self, replay_path: &Path, ticks: u64, canceled: &AtomicBool) -> String {
+        self.analyze_inner(replay_path, None, None, canceled, Some(ticks))
+    }
+
+    fn analyze_inner(&mut self, replay_path: &Path, map: Option<&Path>, offset: Option<i32>, canceled: &AtomicBool, detected: Option<u64>) -> String {
+        let roots = library_roots(&self.settings, Some(replay_path));
+        let mut libraries: Vec<Library> = roots.into_iter().map(|root| self.take_library(root)).collect();
+        let result = analyze(replay_path, map, self.cached_map.as_ref(), &mut libraries, canceled);
+        self.libraries.extend(libraries);
+        let analysis = match result {
+            Ok(analysis) => analysis,
+            Err(error) => {
+                return Object::new().raw("analysis", &error_json(&error)).raw("calibration", &self.calibration(offset)).finish();
+            }
+        };
+        self.cached_map = Some((analysis.map_hash.clone(), analysis.map_path.clone()));
+        self.profile = Some(history::key(&analysis.player));
+        if !canceled.load(Ordering::Relaxed) && analysis.excluded().is_none() {
+            if let Some(summary) = &analysis.summary {
+                if self.history.record(&analysis.player, &analysis.song, analysis.played_at_ticks, summary.median) {
+                    self.save_history();
+                }
+                if self.settings.enabled && self.settings.auto_apply && detected == Some(analysis.played_at_ticks) {
+                    self.observe_auto_apply(replay_path, &analysis, summary.median);
+                }
+            }
+        }
+        Object::new().raw("analysis", &analysis_json(&analysis)).raw("calibration", &self.calibration(offset)).finish()
+    }
+
+    fn take_library(&mut self, root: PathBuf) -> Library {
+        match self.libraries.iter().position(|library| library.root == root) {
+            Some(index) => self.libraries.remove(index),
+            None => Library::new(root),
+        }
+    }
+
+    fn observe_auto_apply(&mut self, path: &Path, analysis: &Analysis, median: f64) {
+        let roots = self.watch_roots();
+        let Some(root) = roots.iter().find(|root| path.parent() == Some(watch::replay_folder(root).as_path())) else { return };
+        let offsets = self.libraries.iter_mut().find(|library| &library.root == root)
+            .and_then(|library| library.offsets(&analysis.map_hash));
+        if offsets == Some((0, 0)) {
+            self.auto_apply.observe(root, &analysis.player, &self.settings.player, &analysis.song, analysis.played_at_ticks, median);
+        }
+    }
+
+    pub fn auto_status(&self) -> String {
+        if !self.settings.auto_apply {
+            return "Auto-apply is off.".into();
+        }
+        if !self.settings.enabled {
+            return "Auto-apply is paused with replay detection.".into();
+        }
+        self.auto_apply.status()
+    }
+
+    pub fn has_queued_offset(&self) -> bool {
+        self.settings.enabled && self.settings.auto_apply && self.auto_apply.pending()
+    }
+
+    pub fn apply_queued(&mut self, write: impl FnOnce(&Path, &[u8], &[u8]) -> Result<WriteResult, String>) {
+        if !self.has_queued_offset() { return; }
+        let roots = self.watch_roots();
+        if let Some(applied) = self.auto_apply.apply(&roots, write) {
+            self.history.reset(&applied.player, replay::now_ticks());
+            self.save_history();
+        }
+    }
+
+    fn save_history(&mut self) {
+        if let Err(error) = self.history.save() {
+            self.warning = Some(error);
+        }
+    }
+
+    pub fn calibration(&self, offset: Option<i32>) -> String {
+        let player = self.profile.clone().unwrap_or_default();
+        let medians = self.history.medians(&player);
+        let advice = match calibration::recommend(&medians, offset) {
+            Advice::Collecting => Object::new().string("kind", "collecting").integer("remaining", (MIN_SONGS - medians.len()) as i64),
+            Advice::Centered => Object::new().string("kind", "centered"),
+            Advice::Mixed => Object::new().string("kind", "mixed"),
+            Advice::Adjust { median, delta, target } => {
+                let object = Object::new().string("kind", "adjust").number("median", median).integer("delta", delta as i64);
+                match target {
+                    Some(target) => object.integer("target", target as i64),
+                    None => object.raw("target", "null"),
+                }
+            }
+        };
+        Object::new()
+            .optional_string("player", self.profile.as_deref())
+            .integer("songs", medians.len() as i64)
+            .integer("minSongs", MIN_SONGS as i64)
+            .numbers("medians", &medians)
+            .raw("advice", &advice.finish())
+            .string("autoStatus", &self.auto_status())
+            .optional_string("warning", self.warning.as_deref())
+            .finish()
+    }
+
+    pub fn reset_calibration(&mut self, offset: Option<i32>) -> String {
+        self.auto_apply.clear();
+        if let Some(player) = self.profile.clone() {
+            self.history.reset(&player, replay::now_ticks());
+            self.save_history();
+        }
+        self.calibration(offset)
+    }
+
+    pub fn settings_json(&self) -> String {
+        let folder = self.settings.folder.as_ref().map(|folder| folder.display().to_string());
+        let default_root = settings::default_root().map(|root| root.display().to_string());
+        Object::new()
+            .boolean("enabled", self.settings.enabled)
+            .boolean("autoApply", self.settings.auto_apply)
+            .optional_string("folder", folder.as_deref())
+            .string("player", &self.settings.player)
+            .optional_string("defaultFolder", default_root.as_deref())
+            .finish()
+    }
+
+    /// Validates and saves watch settings. Returns the settings or an error.
+    pub fn update_settings(&mut self, enabled: bool, auto_apply: bool, folder: Option<&Path>, player: &str) -> Result<String, String> {
+        let folder = match folder {
+            Some(chosen) => Some(library::data_root(chosen).ok_or("Choose the osu!stable folder that contains osu!.db and Data.")?),
+            None => None,
+        };
+        let proposed = Settings { enabled, auto_apply, folder, player: player.trim().to_string() };
+        let reset = self.settings.auto_apply != proposed.auto_apply || self.settings.folder != proposed.folder || self.settings.player != proposed.player;
+        proposed.save()?;
+        self.settings = proposed;
+        if reset { self.auto_apply.clear(); }
+        Ok(self.settings_json())
+    }
+
+    /// The osu!stable folders the watcher polls.
+    pub fn watch_roots(&self) -> Vec<PathBuf> {
+        library_roots(&self.settings, None)
+    }
+}

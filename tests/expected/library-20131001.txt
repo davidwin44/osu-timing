@@ -1,0 +1,3 @@
+"mapPath":"INSTALL/Beatmaps/1 Real/real.osu"
+Matched circles  60/60  |  1.00x playback
+This difficulty has a local or online offset, so it does not count toward calibration.

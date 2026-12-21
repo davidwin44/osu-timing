@@ -1,0 +1,8 @@
+
+Timing check [Test]
+Matched circles  60/60  |  1.00x playback
+
+Tap timing       -12.0 ms median (early)
+                 66% early  |  0% within 3 ms  |  33% late
+
+Use the desktop app to combine at least 3 songs into a universal offset.

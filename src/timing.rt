@@ -1,0 +1,145 @@
+use crate::beatmap::Beatmap;
+
+pub const CENTERED_MS: f64 = 3.0;
+
+pub struct Matches {
+    pub errors: Vec<i64>,
+    pub circles: usize,
+}
+
+pub struct Summary {
+    pub median: f64,
+    pub early: usize,
+    pub centered: usize,
+    pub late: usize,
+}
+
+struct Candidate {
+    taps: u32,
+    error: i64,
+}
+
+pub fn match_circles(map: &Beatmap, frames: &str) -> Result<Matches, String> {
+    let mut matches = Vec::new();
+    matches.resize_with(map.objects.len(), || Candidate { taps: 0, error: 0 });
+    let mut time = 0_i64;
+    let mut last_time = i64::MIN;
+    let mut buttons = 0_u32;
+    let mut first_object = 0;
+    let mut spinner_index = 0;
+    let radius_squared = map.radius * map.radius;
+
+    for frame in frames.trim().split(',') {
+        if frame.is_empty() {
+            continue;
+        }
+        let mut fields = frame.split('|');
+        let delta = frame_field(&mut fields)?.parse::<i32>().map_err(|_| "Invalid replay frame time.")?;
+        if delta == -12345 {
+            continue; // Replay RNG seed marker.
+        }
+        time += i64::from(delta);
+        let x = coordinate(frame_field(&mut fields)?)?;
+        let y = coordinate(frame_field(&mut fields)?)?;
+        let keys = frame_field(&mut fields)?.parse::<u32>().map_err(|_| "Invalid replay frame keys.")?;
+
+        // Filter out the legacy lead-in marker and out-of-order replay frames.
+        if (x == 256.0 && y == -500.0) || time < last_time {
+            continue;
+        }
+        last_time = time;
+
+        // Legacy keyboard presses mirror the corresponding mouse bit.
+        let actions = (keys | (keys >> 2)) & 3;
+        let pressed = actions & !buttons;
+        buttons = actions;
+        if pressed == 0 || pressed == 3 {
+            continue;
+        }
+
+        while spinner_index < map.spinners.len() && map.spinners[spinner_index].1 < time {
+            spinner_index += 1;
+        }
+        if spinner_index < map.spinners.len() && map.spinners[spinner_index].0 <= time {
+            continue;
+        }
+
+        while first_object < map.objects.len() && map.objects[first_object].time < time - map.window {
+            first_object += 1;
+        }
+
+        let mut candidate: Option<usize> = None;
+        let mut ambiguous = false;
+        for index in first_object..map.objects.len() {
+            let object = &map.objects[index];
+            if object.time > time + map.window {
+                break;
+            }
+            let dx = object.x - x;
+            let dy = object.y - y;
+            if dx * dx + dy * dy <= radius_squared {
+                if let Some(first) = candidate {
+                    // A single press cannot identify which of these heads was tapped.
+                    ambiguous = true;
+                    matches[first].taps = 2;
+                    matches[index].taps = 2;
+                } else {
+                    candidate = Some(index);
+                }
+            }
+        }
+        if !ambiguous {
+            if let Some(index) = candidate {
+                let entry = &mut matches[index];
+                entry.taps += 1;
+                entry.error = time - map.objects[index].time;
+            }
+        }
+    }
+
+    let mut errors = Vec::new();
+    let mut circles = 0;
+    for (index, object) in map.objects.iter().enumerate() {
+        if object.circle {
+            circles += 1;
+            if matches[index].taps == 1 {
+                errors.push(matches[index].error);
+            }
+        }
+    }
+    Ok(Matches { errors, circles })
+}
+
+fn frame_field<'a>(fields: &mut impl Iterator<Item = &'a str>) -> Result<&'a str, String> {
+    fields.next().ok_or_else(|| "Incomplete replay frame.".into())
+}
+
+fn coordinate(text: &str) -> Result<f64, String> {
+    let value = text.parse::<f64>().map_err(|_| "Invalid replay cursor position.")?;
+    if !value.is_finite() {
+        return Err("Invalid replay cursor position.".into());
+    }
+    Ok(value)
+}
+
+pub fn summarize(hits: &Matches, rate: f64) -> Option<Summary> {
+    let count = hits.errors.len();
+    if count == 0 {
+        return None;
+    }
+    let mut sorted = hits.errors.clone();
+    let median = median_map_ms(&mut sorted) / rate;
+    let early = sorted.iter().filter(|value| **value as f64 / rate < -CENTERED_MS).count();
+    let late = sorted.iter().filter(|value| **value as f64 / rate > CENTERED_MS).count();
+    Some(Summary { median, early, centered: count - early - late, late })
+}
+
+fn median_map_ms(values: &mut [i64]) -> f64 {
+    values.sort_unstable();
+    let middle = values.len() / 2;
+    if values.len() % 2 == 0 {
+        (values[middle - 1] as f64 + values[middle] as f64) * 0.5
+    } else {
+        values[middle] as f64
+    }
+}

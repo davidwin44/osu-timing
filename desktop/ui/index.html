@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>osu! Timing</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header>
+    <div class="mark" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="heading">
+      <h1>osu! Timing</h1>
+      <p>Replay timing and universal offset for osu!stable</p>
+    </div>
+    <button id="open-replay" class="primary" title="Ctrl+O">Open replay</button>
+  </header>
+
+  <main>
+    <div class="column side">
+      <section class="card">
+        <label class="check"><input type="checkbox" id="watch-enabled"> Auto-detect finished plays</label>
+        <p id="watch-status" class="muted">Looking for the osu! folder…</p>
+        <label class="check"><input type="checkbox" id="auto-apply"> Apply offset when osu!stable closes</label>
+        <button class="link" id="watch-settings">Watch settings</button>
+      </section>
+
+      <section class="card">
+        <h2>Replay setup</h2>
+        <span class="field-label">Replay file</span>
+        <button id="choose-replay" class="file">Choose .osr replay</button>
+        <span class="field-label">Beatmap</span>
+        <button id="choose-map" class="file">Find automatically or browse</button>
+        <button class="link" id="auto-map" hidden>Find the beatmap automatically</button>
+        <button id="analyze" class="wide" disabled>Analyze replay</button>
+      </section>
+    </div>
+
+    <div class="column">
+      <section class="card" id="calibration">
+        <div class="row">
+          <h2>Universal offset</h2>
+          <button class="link" id="reset" hidden>Start new calibration</button>
+        </div>
+        <p id="songs" class="muted"></p>
+        <div id="advice"></div>
+        <p id="excluded" class="muted" hidden></p>
+        <label class="offset" id="offset-row" hidden>Current universal offset (ms)
+          <input id="offset" inputmode="numeric" placeholder="Optional" autocomplete="off">
+        </label>
+        <p id="offset-error" class="warn" hidden>Enter a whole number from −500 to +500 ms.</p>
+        <p id="warning" class="warn" hidden></p>
+        <p id="auto-status" class="muted" role="status"></p>
+      </section>
+
+      <section class="card" id="result"></section>
+    </div>
+  </main>
+
+  <dialog id="settings">
+    <form method="dialog">
+      <h2>Watch settings</h2>
+      <p class="muted">The default osu!stable folder is <span id="default-folder">not found</span>.</p>
+      <span class="field-label">Other osu!stable folder</span>
+      <p id="custom-folder" class="path">None</p>
+      <div class="row start">
+        <button type="button" id="choose-folder">Choose folder…</button>
+        <button type="button" id="clear-folder">Clear folder</button>
+      </div>
+      <label class="field-label" for="player">osu! username (optional)</label>
+      <input id="player" placeholder="Your player name" autocomplete="off">
+      <p class="muted">Only your replays are detected when a name is set.</p>
+      <p id="settings-error" class="warn" hidden></p>
+      <div class="row end">
+        <button value="cancel" formnovalidate>Cancel</button>
+        <button id="apply" class="primary" value="apply">Apply</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

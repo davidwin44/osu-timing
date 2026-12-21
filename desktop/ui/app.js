@@ -1,0 +1,378 @@
+"use strict";
+
+// The interface only displays results. All parsing, matching, calibration,
+// storage and folder watching happen in the Rattle backend.
+const tauri = window.__TAURI__;
+const invoke = tauri.core.invoke;
+const $ = (id) => document.getElementById(id);
+
+const state = {
+  replay: null,
+  map: null,
+  detected: false,
+  busy: false,
+  queued: null,
+  result: null,
+  calibration: null,
+  settings: null,
+  watch: { type: "searching" },
+  latestDetection: 0,
+};
+
+function fileName(path) {
+  return path ? path.split(/[\\/]/).pop() : null;
+}
+
+function offsetValue() {
+  if (state.settings && state.settings.autoApply) return null;
+  const text = $("offset").value.trim();
+  if (!/^[+-]?\d+$/.test(text)) return null;
+  const value = Number(text);
+  return value >= -500 && value <= 500 ? value : null;
+}
+
+async function analyze() {
+  if (!state.replay) return;
+  state.busy = true;
+  state.result = null;
+  render();
+  try {
+    const response = JSON.parse(await invoke("analyze", { replay: state.replay, map: state.map, offset: offsetValue() }));
+    state.result = response.analysis;
+    state.calibration = response.calibration;
+  } catch (error) {
+    state.result = { ok: false, error: String(error) };
+  }
+  state.busy = false;
+  if (state.queued) {
+    const next = state.queued;
+    state.queued = null;
+    openDetected(next);
+    return;
+  }
+  render();
+}
+
+function openDetected(message) {
+  if (state.busy) {
+    state.queued = message;
+    return;
+  }
+  state.replay = message.path;
+  state.map = null;
+  state.detected = true;
+  state.result = message.result.analysis;
+  state.calibration = message.result.calibration;
+  render();
+  refreshCalibration();
+}
+
+function openPaths(paths) {
+  const replay = paths.filter((path) => /\.osr$/i.test(path)).pop();
+  const map = paths.filter((path) => /\.osu$/i.test(path)).pop();
+  if (replay) {
+    if (replay !== state.replay) state.map = null;
+    state.replay = replay;
+    state.detected = false;
+  }
+  if (map) state.map = map;
+  if (replay || map) analyze();
+}
+
+async function pickReplay() {
+  const path = await tauri.dialog.open({ title: "Open an osu! replay", filters: [{ name: "osu! replay", extensions: ["osr"] }] });
+  if (path) openPaths([path]);
+}
+
+async function pickMap() {
+  const path = await tauri.dialog.open({ title: "Open the matching beatmap", filters: [{ name: "osu! beatmap", extensions: ["osu"] }] });
+  if (path) openPaths([path]);
+}
+
+async function refreshCalibration() {
+  state.calibration = JSON.parse(await invoke("calibration", { offset: offsetValue() }));
+  renderCalibration();
+}
+
+function renderWatch() {
+  const enabled = state.settings ? state.settings.enabled : true;
+  $("watch-enabled").checked = enabled;
+  $("auto-apply").checked = state.settings ? state.settings.autoApply : true;
+  const status = $("watch-status");
+  const watch = state.watch;
+  let message = "Looking for the osu! folder…";
+  let tone = "muted";
+  if (!enabled || watch.type === "paused") {
+    message = "Automatic detection is paused.";
+  } else if (watch.type === "status" && watch.folders.length) {
+    message = "Watching osu!stable";
+    tone = "centered";
+  } else if (watch.type === "status") {
+    message = "No osu!stable replay folder found. Choose it in Watch settings.";
+    tone = "warn";
+  }
+  status.textContent = message;
+  status.className = tone;
+  status.title = watch.folders ? watch.folders.join("\n") : "";
+}
+
+function renderSetup() {
+  const replay = $("choose-replay");
+  replay.textContent = state.detected ? "Automatically detected" : fileName(state.replay) || "Choose .osr replay";
+  replay.title = state.replay || "";
+  const found = state.result && state.result.ok ? state.result.mapPath : null;
+  const map = state.map || found;
+  $("choose-map").textContent = fileName(map) || "Find automatically or browse";
+  $("choose-map").title = map || "";
+  $("auto-map").hidden = !state.map;
+  $("analyze").disabled = !state.replay || state.busy;
+}
+
+function element(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function renderCalibration() {
+  const calibration = state.calibration;
+  if (!calibration) return;
+  const songs = calibration.songs;
+  const min = calibration.minSongs;
+  const automatic = state.settings && state.settings.autoApply;
+  $("songs").textContent = !calibration.player
+    ? "Play three different songs to start calibrating."
+    : songs < min ? `${songs} of ${min} songs collected · ${calibration.player}` : `Based on ${songs} different songs · ${calibration.player}`;
+  $("reset").hidden = songs === 0;
+
+  const advice = $("advice");
+  advice.replaceChildren();
+  const kind = calibration.advice.kind;
+  if (kind === "collecting") {
+    const remaining = calibration.advice.remaining;
+    advice.append(element("p", "", `Play ${remaining} more ${remaining === 1 ? "song" : "songs"} with the same audio settings and 0 ms local offset.`));
+  } else if (kind === "centered") {
+    advice.append(element("p", "big", "Keep your current universal offset"));
+  } else if (kind === "mixed") {
+    advice.append(element("p", "", "Timing varies across songs. Keep your current universal offset and collect more plays."));
+  } else if (kind === "adjust") {
+    const { median, delta, target } = calibration.advice;
+    const heading = target === null
+      ? `${delta < 0 ? "Decrease" : "Increase"} by ${Math.abs(delta)} ms`
+      : `Try ${target > 0 ? "+" : ""}${target} ms`;
+    advice.append(element("p", "big", heading));
+    const timing = `Median ${Math.abs(median).toFixed(1)} ms ${median < 0 ? "early" : "late"} across songs.`;
+    advice.append(element("p", "", automatic ? timing : `${timing} Change Universal offset in osu!'s audio settings.`));
+    if (!automatic) advice.append(element("p", "muted", "Start a new calibration after changing the setting."));
+  }
+
+  const excluded = state.result && state.result.ok ? state.result.excluded : null;
+  $("excluded").hidden = !excluded;
+  $("excluded").textContent = excluded || "";
+  $("offset-row").hidden = automatic || songs < min;
+  const text = $("offset").value.trim();
+  $("offset-error").hidden = automatic || !text || offsetValue() !== null;
+  $("warning").hidden = !calibration.warning;
+  $("warning").textContent = calibration.warning || "";
+  $("auto-status").textContent = calibration.autoStatus;
+}
+
+function histogram(errors) {
+  const bins = 17;
+  const zero = Math.floor(bins / 2);
+  const extent = Math.max(0, ...errors.map(Math.abs));
+  const step = Math.max(5, Math.ceil(extent / zero / 5) * 5);
+  const counts = new Array(bins).fill(0);
+  for (const error of errors) {
+    const index = Math.min(bins - 1, Math.max(0, Math.round(error / step) + zero));
+    counts[index] += 1;
+  }
+  const peak = Math.max(1, ...counts);
+  const chart = element("div", "histogram");
+  const bars = element("div", "bars");
+  counts.forEach((count, index) => {
+    const bin = element("div", "bin");
+    if (count) {
+      const bar = element("div");
+      bar.style.height = `${(count / peak) * 100}%`;
+      bar.style.background = `var(--${index < zero ? "early" : index > zero ? "late" : "accent"})`;
+      const middle = (index - zero) * step;
+      bin.title = `${count} ${count === 1 ? "tap" : "taps"} near ${middle > 0 ? "+" : ""}${middle} ms`;
+      bin.append(bar);
+    }
+    bars.append(bin);
+  });
+  const axis = element("div", "axis");
+  axis.append(element("span", "", `−${step * zero} ms`), element("span", "", "0 ms"), element("span", "", `+${step * zero} ms`));
+  chart.append(bars, axis);
+  return chart;
+}
+
+function renderResult() {
+  const card = $("result");
+  card.replaceChildren();
+  const result = state.result;
+  if (!result) {
+    const empty = element("div", "empty");
+    if (state.busy) {
+      empty.append(element("div", "spinner"), element("h2", "", "Analyzing replay…"),
+        element("p", "muted", "Finding the matching beatmap and measuring circle taps."));
+    } else {
+      const mark = element("div", "mark large");
+      mark.append(element("i"), element("i"), element("i"));
+      const watching = state.watch.type === "status" && state.watch.folders.length && state.settings && state.settings.enabled;
+      empty.append(mark);
+      if (watching) {
+        empty.append(element("h2", "", "Waiting for a finished play"), element("p", "muted", "Keep osu! Timing open while you play."));
+      } else {
+        empty.append(element("h2", "", "Open a finished replay"), element("p", "muted", "Drop an .osr here or choose a replay file."),
+          element("p", "muted", "You can also drop the matching .osu."));
+      }
+    }
+    card.append(empty);
+    return;
+  }
+  if (!result.ok) {
+    card.append(element("h2", "", "Replay could not be analyzed"), element("p", "warn", result.error));
+    return;
+  }
+  card.append(element("h2", "", "Tap timing"), element("p", "muted", `${result.title}  ·  ${result.difficulty}`));
+  if (result.median === null) {
+    card.append(element("p", "", "No unambiguous circle taps were found. Try a more spaced-out difficulty."));
+    return;
+  }
+  const direction = result.median < -3 ? "early" : result.median > 3 ? "late" : "centered";
+  const median = element("div", `median ${direction}`);
+  median.append(element("strong", "", `${Math.abs(result.median).toFixed(1)} ms`), element("span", "", direction));
+  const speed = result.rate.toFixed(2);
+  card.append(median, element("p", "muted", `Median tap error across ${result.matched} of ${result.circles} circles  ·  ${speed}× speed`));
+  card.append(histogram(result.errors));
+  const metrics = element("div", "metrics");
+  const percent = (value) => `${Math.round((value * 100) / result.matched)}%`;
+  metrics.append(element("span", "early", `Early  ${percent(result.early)}`), element("span", "centered", `Within 3 ms  ${percent(result.centered)}`),
+    element("span", "late", `Late  ${percent(result.late)}`));
+  card.append(metrics);
+}
+
+function render() {
+  renderWatch();
+  renderSetup();
+  renderCalibration();
+  renderResult();
+}
+
+// Watch settings dialog.
+let draftFolder = null;
+
+function renderDraft() {
+  $("custom-folder").textContent = draftFolder || "None";
+  $("clear-folder").disabled = !draftFolder;
+}
+
+function openSettings() {
+  draftFolder = state.settings.folder;
+  $("player").value = state.settings.player;
+  $("default-folder").textContent = state.settings.defaultFolder || "not found";
+  $("settings-error").hidden = true;
+  renderDraft();
+  $("settings").showModal();
+}
+
+async function saveSettings(enabled, folder, player, autoApply = state.settings.autoApply) {
+  try {
+    state.settings = JSON.parse(await invoke("update_settings", { enabled, folder, player, autoApply }));
+    await refreshCalibration();
+    return null;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+$("settings").addEventListener("submit", async (event) => {
+  if (event.submitter && event.submitter.value === "apply") {
+    event.preventDefault();
+    const error = await saveSettings(state.settings.enabled, draftFolder, $("player").value);
+    if (error) {
+      $("settings-error").textContent = error;
+      $("settings-error").hidden = false;
+      return;
+    }
+    $("settings").close();
+    render();
+  }
+});
+
+$("choose-folder").addEventListener("click", async () => {
+  const folder = await tauri.dialog.open({ title: "Choose the osu!stable folder", directory: true });
+  if (folder) {
+    draftFolder = folder;
+    renderDraft();
+  }
+});
+$("clear-folder").addEventListener("click", () => {
+  draftFolder = null;
+  renderDraft();
+});
+
+$("watch-enabled").addEventListener("change", async (event) => {
+  const error = await saveSettings(event.target.checked, state.settings.folder, state.settings.player);
+  if (error) $("watch-status").textContent = error;
+  render();
+});
+$("auto-apply").addEventListener("change", async (event) => {
+  const error = await saveSettings(state.settings.enabled, state.settings.folder, state.settings.player, event.target.checked);
+  render();
+  if (error) $("auto-status").textContent = error;
+});
+$("watch-settings").addEventListener("click", openSettings);
+$("open-replay").addEventListener("click", pickReplay);
+$("choose-replay").addEventListener("click", pickReplay);
+$("choose-map").addEventListener("click", pickMap);
+$("auto-map").addEventListener("click", () => {
+  state.map = null;
+  analyze();
+});
+$("analyze").addEventListener("click", analyze);
+$("reset").addEventListener("click", async () => {
+  state.calibration = JSON.parse(await invoke("reset_calibration", { offset: offsetValue() }));
+  $("offset").value = "";
+  renderCalibration();
+});
+$("offset").addEventListener("input", refreshCalibration);
+document.addEventListener("keydown", (event) => {
+  if (event.ctrlKey && event.key.toLowerCase() === "o") {
+    event.preventDefault();
+    pickReplay();
+  }
+});
+document.addEventListener("contextmenu", (event) => event.preventDefault());
+
+tauri.event.listen("watch", (event) => {
+  state.watch = JSON.parse(event.payload);
+  render();
+});
+
+tauri.event.listen("detected-play", (event) => {
+  const message = JSON.parse(event.payload);
+  if (message.ticks > state.latestDetection) {
+    state.latestDetection = message.ticks;
+    openDetected(message);
+  }
+});
+
+tauri.event.listen("auto-apply-status", refreshCalibration);
+
+tauri.webview.getCurrentWebview().onDragDropEvent((event) => {
+  const type = event.payload.type;
+  document.body.classList.toggle("dropping", type === "enter" || type === "over");
+  if (type === "drop") openPaths(event.payload.paths);
+});
+
+(async () => {
+  state.settings = JSON.parse(await invoke("settings"));
+  state.watch = JSON.parse(await invoke("watch_status"));
+  await refreshCalibration();
+  render();
+  openPaths(await invoke("launch_paths"));
+})();
